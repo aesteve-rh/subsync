@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Read only queries on a local repository."""
+
+import subprocess
+from collections.abc import Iterable
+
+import pygit2
+
+
+class Git:
+    """A local repository: the git CLI for history and diffs, which libgit2
+    is much slower at on the kernel tree, pygit2 for single objects."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.repo = pygit2.Repository(path)
+
+    def run(self, *args: str, input: str | None = None) -> str:
+        return subprocess.run(
+            ["git", "-C", self.path, *args],
+            input=input,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+
+    def rev_list(self, *args: str) -> list[str]:
+        return self.run("rev-list", *args).split()
+
+    def message(self, sha: str) -> str:
+        """The commit message of SHA, empty if it is not a local commit."""
+        obj = self.repo.get(sha)
+        return obj.message if isinstance(obj, pygit2.Commit) else ""
+
+    def changed_files(self, shas: Iterable[str]) -> dict[str, list[str]]:
+        """sha -> paths it changes."""
+        files: dict[str, list[str]] = {}
+        sha = ""
+        for line in self.run("show", "--name-only", "--format=%x00%H", *shas).splitlines():
+            if line.startswith("\0"):
+                sha = line[1:]
+                files[sha] = []
+            elif line:
+                files[sha].append(line)
+        return files
+
+    def patch_ids(self, shas: Iterable[str]) -> dict[str, str]:
+        """sha -> stable patch id; commits with an empty patch have none."""
+        out = self.run("patch-id", "--stable", input=self.run("show", *shas))
+        return {sha: pid for pid, sha in (line.split() for line in out.splitlines())}

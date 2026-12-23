@@ -6,14 +6,12 @@
 import configparser
 import os
 import re
-import subprocess
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-import pygit2
-
+from .git import Git
 from .kerneloscope import Kerneloscope, Row
 
 
@@ -29,6 +27,11 @@ class Status(str, Enum):
 
 
 FIXES_RE = re.compile(r"^Fixes:", re.MULTILINE)
+REVERTS_RE = re.compile(r"^This reverts commit ([0-9a-f]{12,40})", re.MULTILINE)
+
+# A commit selected by its paths is treewide, and goes to review, when it
+# touches more files outside the paths than inside, and at least this many.
+TREEWIDE_FILES = 20
 
 # get_missing_fixes kind -> (source, status, reason); other kinds are ignored
 FIX_KINDS: dict[str, tuple[str, Status, str]] = {
@@ -89,9 +92,10 @@ class Collector:
     apply:  commits on the paths up to TAG, mainline fixes merged after TAG
             (Fixes: tag), missing fixes and reverts of anything applied
     review: partial backports, commits reverted upstream, series siblings
-            (unless with_series), mentions, post tag commits without Fixes:
+            (unless with_series), mentions, post tag commits without Fixes:,
+            treewide commits that mostly change files outside the paths
     skip:   excluded, not in mainline yet, not in the local REMOTE/REF, second
-            copies of a patch merged twice
+            copies of a patch merged twice, reverts of commits not applied
     """
 
     def __init__(
@@ -109,23 +113,13 @@ class Collector:
         with_series: bool = False,
     ) -> None:
         self.k = kscope
-        self.repo = pygit2.Repository(repo_path)
-        self.repo_path = repo_path
+        self.git = Git(repo_path)
         self.tree, self.tag = tree, tag
         self.upstream = f"{remote}/{ref}"
         self.include, self.exclude = include, exclude
         self.excluded = tuple(excluded)
         self.with_series = with_series
         self.cands: dict[str, Candidate] = {}  # sha -> Candidate, insertion ordered
-
-    def _rev_list(self, *args: str) -> list[str]:
-        out = subprocess.run(
-            ["git", "-C", self.repo_path, "rev-list", *args],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-        return out.split()
 
     def _is_excluded(self, sha: str) -> bool:
         return any(sha.startswith(e) for e in self.excluded)
@@ -180,7 +174,8 @@ class Collector:
         """Position of each local upstream commit since the tree base, oldest first."""
         origin = self.k.trees[self.tree].get("origin")
         span = f"{origin}..{self.upstream}" if origin else self.upstream
-        return {sha: i for i, sha in enumerate(self._rev_list("--topo-order", "--reverse", span))}
+        commits = self.git.rev_list("--topo-order", "--reverse", span)
+        return {sha: i for i, sha in enumerate(commits)}
 
     def _add_up_to_tag(self) -> None:
         """Commits on the paths up to the tag."""
@@ -193,15 +188,54 @@ class Collector:
 
     def _add_post_tag(self) -> None:
         """Commits on the paths after the tag: mainline fixes apply, the rest is reviewed."""
-        post_tag = set(self._rev_list(f"{self.tag}..{self.upstream}"))
+        post_tag = set(self.git.rev_list(f"{self.tag}..{self.upstream}"))
         for row in self._path_commits():
             if row["merge"] or row["commit"] in self.cands or row["commit"] not in post_tag:
                 continue
-            obj = self.repo.get(row["commit"])
-            if isinstance(obj, pygit2.Commit) and FIXES_RE.search(obj.message):
+            if FIXES_RE.search(self.git.message(row["commit"])):
                 self._add(row, "postfix")
             else:
                 self._add(row, "posttag", Status.REVIEW, "after the tag, no Fixes: tag")
+
+    def _inside(self, path: str) -> bool:
+        return bool(
+            self.include
+            and re.search(self.include, path)
+            and not (self.exclude and re.search(self.exclude, path))
+        )
+
+    def _review_treewide(self) -> None:
+        """Commits selected by their paths that mostly change the rest of the tree.
+
+        A tree wide API conversion touches the subsystem too, but is not a
+        subsystem change. Their fixes follow them to review.
+        """
+        by_path = [
+            c
+            for c in self.cands.values()
+            if c.source in ("path", "postfix") and c.status == Status.APPLY
+        ]
+        if not by_path:
+            return
+        files = self.git.changed_files(c.sha for c in by_path)
+        for cand in by_path:
+            inside = sum(map(self._inside, files.get(cand.sha, [])))
+            outside = len(files.get(cand.sha, [])) - inside
+            if outside >= TREEWIDE_FILES and outside > inside:
+                cand.status = Status.REVIEW
+                cand.reason = f"treewide, {outside} files outside the paths"
+
+    def _skip_unapplied_reverts(self) -> None:
+        """A revert of a candidate that is not applied would revert nothing."""
+        by_short = {c.short: c for c in self.cands.values()}
+        for cand in self.cands.values():
+            if cand.status != Status.APPLY:
+                continue
+            m = REVERTS_RE.search(self.git.message(cand.sha))
+            reverted = m and by_short.get(m.group(1)[:12])
+            if reverted and reverted.status != Status.APPLY:
+                cand.status = Status.SKIP
+                cand.reason = f"reverts {reverted.short}, which is not applied"
 
     def _add_series(self) -> None:
         """Other commits of upstream series that are already selected in part."""
@@ -245,23 +279,6 @@ class Collector:
             elif cand.sha not in order:
                 cand.status, cand.reason = Status.SKIP, f"not in local {self.upstream}, fetch it"
 
-    def _patch_ids(self, shas: list[str]) -> dict[str, str]:
-        """sha -> stable patch id."""
-        show = subprocess.run(
-            ["git", "-C", self.repo_path, "show", *shas],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-        out = subprocess.run(
-            ["git", "-C", self.repo_path, "patch-id", "--stable"],
-            input=show,
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-        return {sha: pid for pid, sha in (line.split() for line in out.splitlines())}
-
     def _skip_duplicates(self, order: dict[str, int]) -> None:
         """The same patch merged upstream twice, through two trees.
 
@@ -279,7 +296,7 @@ class Collector:
         )
         if not same:
             return
-        ids = self._patch_ids([c.sha for c in same])
+        ids = self.git.patch_ids(c.sha for c in same)
         first: dict[str, Candidate] = {}  # patch id -> first commit with it
         for cand in same:
             pid = ids.get(cand.sha)
@@ -295,8 +312,10 @@ class Collector:
         # order matters: series and fixes are looked up for what is selected so far
         self._add_up_to_tag()
         self._add_post_tag()
+        self._review_treewide()  # before the fixes, so its fixes follow it to review
         self._add_series()
         self._add_fixes()
+        self._skip_unapplied_reverts()
         self._skip_unfetchable(order)
         self._skip_duplicates(order)
         return sorted(self.cands.values(), key=lambda c: order.get(c.sha, len(order)))

@@ -109,38 +109,116 @@ def test_collect_excluded(kernel: Kernel) -> None:
     assert ("fix", "review", "fix", "fixes a commit under review") in plan
 
 
-def test_collect_skips_duplicate_patches(kernel: Kernel) -> None:
-    """The same patch merged twice upstream: only the first copy is applied."""
-    p = kernel.path
+Change = tuple[str, str, dict[str, str | None]]  # name, message, path -> content (None: remove)
+
+
+def add_upstream(
+    k: Kernel, changes: list[Change], *, pre_tag: bool = False, listed: tuple[str, ...] = ()
+) -> None:
+    """Commit CHANGES to upstream/master; kerneloscope lists them on the paths.
+
+    pre_tag lists them as up to the tag, otherwise as after it. listed
+    limits which ones kerneloscope lists (default all).
+    """
+    p = k.path
     git(p, "checkout", "-q", "master")
-    # all titled "can: dup"; undo removes the file so dup2 adds it again, empty changes nothing
-    for name, content in (
-        ("dup1", "x\n"),
-        ("undo", None),
-        ("dup2", "x\n"),
-        ("lookalike", "y\n"),
-        ("empty", "y\n"),
-    ):
-        if content is None:
-            git(p, "rm", "-q", "dup.c")
-        else:
-            (p / "dup.c").write_text(content)
-            git(p, "add", "dup.c")
-        kernel.sha[name] = commit(p, "can: dup\n\nFixes: 123456789abc")
+    for name, message, files in changes:
+        for path, content in files.items():
+            if content is None:
+                git(p, "rm", "-q", path)
+            else:
+                (p / path).parent.mkdir(parents=True, exist_ok=True)
+                (p / path).write_text(content)
+                git(p, "add", path)
+        k.sha[name] = commit(p, message)
     git(p, "update-ref", "refs/remotes/upstream/master", "HEAD")
     git(p, "checkout", "-q", "work")
 
-    names = ("dup1", "dup2", "lookalike", "empty")
-    rows = [kernel.row(n, merge=False, subject="can: dup") for n in names]
-    old = kernel.kscope.responses["commit_list"]
-    kernel.kscope.responses["commit_list"] = lambda top=None, **kw: (
-        old(top=top) + ([] if top else rows)
+    subjects = {name: message.split("\n")[0] for name, message, _ in changes}
+    rows = [k.row(n, merge=False, subject=subjects[n]) for n in listed or subjects]
+    old = k.kscope.responses["commit_list"]
+    k.kscope.responses["commit_list"] = lambda top=None, **kw: (
+        old(top=top) + (rows if pre_tag or not top else [])
+    )
+
+
+def test_collect_skips_duplicate_patches(kernel: Kernel) -> None:
+    """The same patch merged twice upstream: only the first copy is applied."""
+    # undo removes the file so dup2 adds it again, empty changes nothing
+    msg = "can: dup\n\nFixes: 123456789abc"
+    add_upstream(
+        kernel,
+        [
+            ("dup1", msg, {"dup.c": "x\n"}),
+            ("undo", msg, {"dup.c": None}),
+            ("dup2", msg, {"dup.c": "x\n"}),
+            ("lookalike", msg, {"dup.c": "y\n"}),
+            ("empty", msg, {"dup.c": "y\n"}),
+        ],
+        listed=("dup1", "dup2", "lookalike", "empty"),
     )
     plan = {name: (status, reason) for name, status, _, reason in collect(kernel)}
     assert plan["dup1"] == ("apply", "")
     assert plan["dup2"] == ("skip", f"same patch as {kernel.sha['dup1'][:12]}")
     assert plan["lookalike"] == ("apply", "")
     assert plan["empty"] == ("apply", "")
+
+
+def files(n: int, where: str) -> dict[str, str | None]:
+    return {f"{where}/f{i}.c": f"{where}\n" for i in range(n)}
+
+
+def test_collect_reviews_treewide(kernel: Kernel) -> None:
+    """Selected by its paths but mostly changing the rest of the tree."""
+    msg = "{}\n\nFixes: 123456789abc"
+    add_upstream(
+        kernel,
+        [
+            (
+                "treewide",
+                msg.format("treewide: convert"),
+                {**files(20, "a"), **files(1, "net/can/a")},
+            ),
+            ("headers", msg.format("can: headers"), {**files(19, "b"), **files(1, "net/can/b")}),
+            ("core", msg.format("can: core"), {**files(20, "c"), **files(21, "net/can/c")}),
+            (
+                "excluded",
+                msg.format("can: old"),
+                {**files(20, "net/can/old"), **files(1, "net/can/d")},
+            ),
+            ("treewide_fix", "x: fix the conversion", {}),
+        ],
+        listed=("treewide", "headers", "core", "excluded"),
+    )
+    kernel.kscope.responses["get_missing_fixes"] += [
+        kernel.row("treewide", kind="x", fixes=[kernel.sha["treewide_fix"]]),
+        kernel.row("treewide_fix", kind="f"),
+    ]
+    plan = {
+        name: (status, reason)
+        for name, status, _, reason in collect(kernel, exclude="^net/can/old/")
+    }
+    assert plan["treewide"] == ("review", "treewide, 20 files outside the paths")
+    assert plan["treewide_fix"] == ("review", "fixes a commit under review")
+    assert plan["headers"] == ("apply", "")  # below the threshold
+    assert plan["core"] == ("apply", "")  # more inside than outside
+    # excluded paths count as outside
+    assert plan["excluded"] == ("review", "treewide, 20 files outside the paths")
+
+
+def test_collect_skips_reverts_of_unapplied(kernel: Kernel) -> None:
+    sha = kernel.sha
+    add_upstream(
+        kernel,
+        [
+            ("revert", f'Revert "can: partial"\n\nThis reverts commit {sha["partial"]}.', {}),
+            ("revert_ok", f'Revert "can: path"\n\nThis reverts commit {sha["path"][:12]}.', {}),
+        ],
+        pre_tag=True,
+    )
+    plan = {name: (status, reason) for name, status, _, reason in collect(kernel)}
+    assert plan["revert"] == ("skip", f"reverts {sha['partial'][:12]}, which is not applied")
+    assert plan["revert_ok"] == ("apply", "")
 
 
 def test_collect_from_tree_origin(kernel: Kernel) -> None:

@@ -230,7 +230,7 @@ need `--tree`.
 * no tracked changes in the worktree
 * no git-backport queue or `git am` in progress
 * the local `<ref>` branch contains `<remote>/<ref>`
-* the Jira ticket ID is well formed (`sync` only)
+* the Jira (RHEL) ticker ID is well formed (`sync` only)
 
 `cve` works on the local branch only, so it checks just the repository, that
 no git-backport queue or `git am` is in progress, and the vulns repo.

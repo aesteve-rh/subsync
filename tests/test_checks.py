@@ -14,7 +14,6 @@ from subsync.checks import (
     CheckError,
     Preflight,
     doctor,
-    jira_url,
     local_preflight,
     preflight,
 )
@@ -219,10 +218,18 @@ def test_vulns_stale(tmp_path: Path, vulns_dir: Path, monkeypatch: pytest.Monkey
     )
 
 
-@pytest.mark.parametrize("ticket", ["rhel-1", "RHEL1", "RHEL-1x"])
-def test_jira(ticket: str) -> None:
-    assert jira_url("VROOM-2") == "https://redhat.atlassian.net/browse/VROOM-2"
-    with pytest.raises(CheckError, match="bad Jira ticket ID"):
+@pytest.mark.parametrize(
+    "ticket, message",
+    [
+        ("rhel-1", "bad Jira ticket ID"),
+        ("RHEL1", "bad Jira ticket ID"),
+        ("RHEL-1x", "bad Jira ticket ID"),
+        ("VROOM-62186", "VROOM-62186 is not a RHEL ticket, backports reference one"),
+    ],
+)
+def test_jira(ticket: str, message: str) -> None:
+    assert Preflight(jira="RHEL-339843").check_jira().endswith("/browse/RHEL-339843")
+    with pytest.raises(CheckError, match=message):
         Preflight(jira=ticket).check_jira()
 
 

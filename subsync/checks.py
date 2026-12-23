@@ -303,8 +303,11 @@ class Preflight:
         return f"{len(self.cves)} CVEs, updated {days} days ago{stale}"
 
     def check_jira(self) -> str:
+        """The backports go to RHEL trees, whose commits reference RHEL tickets."""
         if not self.jira or not re.fullmatch(r"[A-Z]+-\d+", self.jira):
             raise CheckError(f"bad Jira ticket ID {self.jira} (want e.g. RHEL-317768)")
+        if not self.jira.startswith("RHEL-"):
+            raise CheckError(f"{self.jira} is not a RHEL ticket, backports reference one")
         return jira_url(self.jira)
 
 
