@@ -31,7 +31,7 @@ class Row(_RowBase, total=False):
     added: bool  # get_missing_series: not in the tree yet
     included: bool  # get_missing_series: already selected
     kind: str  # get_missing_fixes: "f" fix, "r" revert, "" mention, ...
-    fixes: list[str]  # get_missing_fixes: 12 char shas of the commits fixing this one
+    fixes: list[str]  # get_missing_fixes: full shas of the commits fixing this one
 
 
 class KerneloscopeError(Exception):

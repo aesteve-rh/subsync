@@ -46,7 +46,7 @@ class Candidate:
     trees: list[str]
     status: Status = Status.APPLY
     reason: str = ""
-    fixed_by: list[str] = field(default_factory=list)  # 12 char shas fixing this commit
+    fixed_by: list[str] = field(default_factory=list)  # shas fixing this commit
     fixes: list[str] = field(default_factory=list)  # candidate shas this commit fixes
     cves: list[str] = field(default_factory=list)  # CVE IDs this commit fixes
 
@@ -90,7 +90,8 @@ class Collector:
             (Fixes: tag), missing fixes and reverts of anything applied
     review: partial backports, commits reverted upstream, series siblings
             (unless with_series), mentions, post tag commits without Fixes:
-    skip:   excluded, not in mainline yet, not in the local REMOTE/REF
+    skip:   excluded, not in mainline yet, not in the local REMOTE/REF, second
+            copies of a patch merged twice
     """
 
     def __init__(
@@ -157,8 +158,8 @@ class Collector:
         """A fix is only applied if something it fixes is applied too."""
         targets: dict[str, list[str]] = {}  # fix short sha -> shas it fixes
         for cand in self.cands.values():
-            for fix in cand.fixed_by:
-                targets.setdefault(fix, []).append(cand.sha)
+            for fix in cand.fixed_by:  # full shas, short ones would match too
+                targets.setdefault(fix[:12], []).append(cand.sha)
         for cand in self.cands.values():
             cand.fixes = targets.get(cand.short, [])
         changed = True
@@ -244,6 +245,51 @@ class Collector:
             elif cand.sha not in order:
                 cand.status, cand.reason = Status.SKIP, f"not in local {self.upstream}, fetch it"
 
+    def _patch_ids(self, shas: list[str]) -> dict[str, str]:
+        """sha -> stable patch id."""
+        show = subprocess.run(
+            ["git", "-C", self.repo_path, "show", *shas],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        out = subprocess.run(
+            ["git", "-C", self.repo_path, "patch-id", "--stable"],
+            input=show,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        return {sha: pid for pid, sha in (line.split() for line in out.splitlines())}
+
+    def _skip_duplicates(self, order: dict[str, int]) -> None:
+        """The same patch merged upstream twice, through two trees.
+
+        git am -3 would skip the second copy as already applied, so the plan
+        skips it too and counts only what is really applied. Only commits
+        sharing a subject are compared, which keeps it to a few.
+        """
+        by_subject: dict[str, list[Candidate]] = {}
+        for cand in self.cands.values():
+            if cand.status == Status.APPLY:
+                by_subject.setdefault(cand.subject, []).append(cand)
+        same = sorted(
+            (c for group in by_subject.values() if len(group) > 1 for c in group),
+            key=lambda c: order[c.sha],
+        )
+        if not same:
+            return
+        ids = self._patch_ids([c.sha for c in same])
+        first: dict[str, Candidate] = {}  # patch id -> first commit with it
+        for cand in same:
+            pid = ids.get(cand.sha)
+            if pid is None:  # empty patch, nothing to compare
+                continue
+            if pid in first:
+                cand.status, cand.reason = Status.SKIP, f"same patch as {first[pid].short}"
+            else:
+                first[pid] = cand
+
     def collect(self) -> list[Candidate]:
         order = self._topo_order()
         # order matters: series and fixes are looked up for what is selected so far
@@ -252,4 +298,5 @@ class Collector:
         self._add_series()
         self._add_fixes()
         self._skip_unfetchable(order)
+        self._skip_duplicates(order)
         return sorted(self.cands.values(), key=lambda c: order.get(c.sha, len(order)))

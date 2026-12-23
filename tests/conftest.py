@@ -206,8 +206,8 @@ def kernel(repo: Path, monkeypatch: pytest.MonkeyPatch) -> Kernel:
             k.row("path", added=False, included=True),
         ],
         "get_missing_fixes": [
-            k.row("path", kind="x", fixes=[sha["fix"][:12]]),
-            k.row("partial", kind="x", fixes=[sha["fix2"][:12]]),
+            k.row("path", kind="x", fixes=[sha["fix"]]),  # full shas, like the server
+            k.row("partial", kind="x", fixes=[sha["fix2"]]),
             k.row("fix", kind="f"),
             k.row("fix2", kind="f"),
             k.row("mention", kind=""),

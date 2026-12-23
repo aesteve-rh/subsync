@@ -2,7 +2,7 @@
 from pathlib import Path
 
 import pytest
-from conftest import Kernel, git
+from conftest import Kernel, commit, git
 
 from subsync.collect import Collector, Status, excludes_path, load_excluded
 
@@ -92,7 +92,7 @@ def test_collect_links_fixes(kernel: Kernel) -> None:
         ).collect()
     }
     sha = kernel.sha
-    assert cands[sha["path"]].fixed_by == [sha["fix"][:12]]
+    assert cands[sha["path"]].fixed_by == [sha["fix"]]
     assert cands[sha["fix"]].fixes == [sha["path"]]
     assert cands[sha["fix2"]].fixes == [sha["partial"]]
     assert cands[sha["path"]].short == sha["path"][:12]
@@ -107,6 +107,40 @@ def test_collect_excluded(kernel: Kernel) -> None:
     assert ("path", "skip", "path", "excluded (subsys-commits.excludes)") in plan
     # nothing it fixes is applied any more, so its fix goes to review
     assert ("fix", "review", "fix", "fixes a commit under review") in plan
+
+
+def test_collect_skips_duplicate_patches(kernel: Kernel) -> None:
+    """The same patch merged twice upstream: only the first copy is applied."""
+    p = kernel.path
+    git(p, "checkout", "-q", "master")
+    # all titled "can: dup"; undo removes the file so dup2 adds it again, empty changes nothing
+    for name, content in (
+        ("dup1", "x\n"),
+        ("undo", None),
+        ("dup2", "x\n"),
+        ("lookalike", "y\n"),
+        ("empty", "y\n"),
+    ):
+        if content is None:
+            git(p, "rm", "-q", "dup.c")
+        else:
+            (p / "dup.c").write_text(content)
+            git(p, "add", "dup.c")
+        kernel.sha[name] = commit(p, "can: dup\n\nFixes: 123456789abc")
+    git(p, "update-ref", "refs/remotes/upstream/master", "HEAD")
+    git(p, "checkout", "-q", "work")
+
+    names = ("dup1", "dup2", "lookalike", "empty")
+    rows = [kernel.row(n, merge=False, subject="can: dup") for n in names]
+    old = kernel.kscope.responses["commit_list"]
+    kernel.kscope.responses["commit_list"] = lambda top=None, **kw: (
+        old(top=top) + ([] if top else rows)
+    )
+    plan = {name: (status, reason) for name, status, _, reason in collect(kernel)}
+    assert plan["dup1"] == ("apply", "")
+    assert plan["dup2"] == ("skip", f"same patch as {kernel.sha['dup1'][:12]}")
+    assert plan["lookalike"] == ("apply", "")
+    assert plan["empty"] == ("apply", "")
 
 
 def test_collect_from_tree_origin(kernel: Kernel) -> None:
