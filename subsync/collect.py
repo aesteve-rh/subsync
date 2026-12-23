@@ -50,8 +50,8 @@ class Candidate:
 
 def excludes_path() -> Path:
     """The exclude list shared with subsys-commits.py."""
-    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
-    return Path(base) / "subsys-commits.excludes"
+    base = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
+    return Path(base).expanduser() / "subsys-commits.excludes"
 
 
 def _version(name: str) -> tuple[int, ...] | None:
@@ -88,6 +88,7 @@ class Collector:
 
     def __init__(
         self,
+        *,
         kscope: Kerneloscope,
         repo_path: str,
         tree: str,
@@ -169,7 +170,7 @@ class Collector:
 
     def _topo_order(self) -> dict[str, int]:
         """Position of each local upstream commit since the tree base, oldest first."""
-        origin = self.k.trees()[self.tree].get("origin")
+        origin = self.k.trees[self.tree].get("origin")
         span = f"{origin}..{self.upstream}" if origin else self.upstream
         return {sha: i for i, sha in enumerate(self._rev_list("--topo-order", "--reverse", span))}
 

@@ -33,6 +33,7 @@ class Preflight:
 
     def __init__(
         self,
+        *,
         remote: str = config.DEFAULT_REMOTE,
         ref: str = config.DEFAULT_REF,
         tag: str | None = None,
@@ -117,8 +118,8 @@ class Preflight:
         cfg = self._repo().config
         try:
             return f"{cfg['user.name']} <{cfg['user.email']}>"
-        except KeyError:
-            raise CheckError("user.name / user.email not set (git-backport needs both)")
+        except KeyError as e:
+            raise CheckError("user.name / user.email not set (git-backport needs both)") from e
 
     def check_clean(self) -> str:
         if self._repo().status(untracked_files="no"):
@@ -128,8 +129,8 @@ class Preflight:
     def check_remote(self) -> str:
         try:
             url = self._repo().remotes[self.remote].url
-        except KeyError:
-            raise CheckError(f"no remote named {self.remote}")
+        except KeyError as e:
+            raise CheckError(f"no remote named {self.remote}") from e
         if url is None:
             raise CheckError(f"remote {self.remote} has no URL")
         return url
@@ -138,8 +139,8 @@ class Preflight:
         """The commit REFNAME points to; MISSING is the error if it does not resolve."""
         try:
             return self._repo().references[refname].peel(pygit2.Commit)
-        except (KeyError, ValueError):  # ValueError: invalid ref name, e.g. --tag v7..3
-            raise CheckError(missing)
+        except (KeyError, ValueError) as e:  # ValueError: invalid ref name, e.g. --tag v7..3
+            raise CheckError(missing) from e
 
     def _short(self, refname: str, hint: str) -> str:
         return str(self._commit(refname, f"{refname} not found, {hint}").id)[:12]
@@ -175,9 +176,9 @@ class Preflight:
 
     def check_tree(self) -> str:
         try:
-            trees = self.kerneloscope.trees()
+            trees = self.kerneloscope.trees
         except KerneloscopeError as e:
-            raise CheckError(f"{e} (server unreachable? VPN?)")
+            raise CheckError(f"{e} (server unreachable? VPN?)") from e
         if self.tree_override:
             if self.tree_override not in trees:
                 raise CheckError(f"kerneloscope knows no tree {self.tree_override}")
@@ -186,15 +187,15 @@ class Preflight:
         repo = self._repo()
         try:
             upstream = repo.branches.local[self.branch or ""].upstream
-        except (KeyError, ValueError):
-            raise CheckError("not on a local branch, pass --tree")
+        except (KeyError, ValueError) as e:
+            raise CheckError("not on a local branch, pass --tree") from e
         if upstream is None:  # pygit2 has no exception for this, only None
             raise CheckError(f"branch {self.branch} tracks nothing, pass --tree")
         try:
             remote_name = upstream.remote_name
             url = repo.remotes[remote_name].url or ""
-        except (KeyError, ValueError):  # ValueError: tracks a local branch
-            raise CheckError(f"{upstream.branch_name} is not a remote branch, pass --tree")
+        except (KeyError, ValueError) as e:  # ValueError: tracks a local branch
+            raise CheckError(f"{upstream.branch_name} is not a remote branch, pass --tree") from e
         remote_branch = upstream.branch_name.removeprefix(remote_name + "/")
         self.tree = infer_tree(trees, url, remote_branch)
         if not self.tree:
@@ -207,7 +208,7 @@ class Preflight:
         try:
             self.owners = Owners(self.owners_path)
         except OwnersError as e:
-            raise CheckError(f"{e}, pass --owners or SUBSYNC_OWNERS")
+            raise CheckError(f"{e}, pass --owners or SUBSYNC_OWNERS") from e
         source = self.owners_path or "downloaded from the documentation repo"
         return f"{len(self.owners.data['subsystems'])} subsystems, {source}"
 
@@ -217,7 +218,7 @@ class Preflight:
         try:
             self.cves = Vulns(self.vulns)
         except VulnsError as e:
-            raise CheckError(str(e))
+            raise CheckError(str(e)) from e
         try:
             head = pygit2.Repository(self.vulns).head.peel(pygit2.Commit)
         except pygit2.GitError:

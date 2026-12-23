@@ -148,7 +148,7 @@ def test_local_ref_and_pending() -> None:
 
         # tracking a local branch: no remote to infer the tree from
         _git(d, "branch", "--set-upstream-to", "master")
-        pf.kerneloscope._trees = {}  # skip the server
+        pf.kerneloscope.trees = {}  # skip the server
         try:
             pf.check_tree()
             raise AssertionError("expected CheckError")

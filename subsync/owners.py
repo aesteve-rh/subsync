@@ -3,10 +3,10 @@
 # (c) 2022 Red Hat, Inc.; author: Jiri Benc <jbenc@redhat.com>
 """Subsystem paths: owners.yaml labels and plain paths, as kerneloscope regexes."""
 
-import os
 import urllib.error
 import urllib.request
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 import yaml
@@ -58,12 +58,12 @@ def glob_to_regex(pattern: str) -> str:
     return f"^{regex}" if regex.endswith("/") else f"^{regex}$"
 
 
-def paths_to_regex(paths: Iterable[str], worktree: str = ".") -> str | None:
+def paths_to_regex(paths: Iterable[str], worktree: str | Path = ".") -> str | None:
     """Plain paths to one regex; directories match everything below them."""
     regexes = set()
     for path in paths:
         path = path.rstrip("/")
-        if os.path.isdir(os.path.join(worktree, path)):
+        if (Path(worktree) / path).is_dir():
             path += "/"
         regexes.add(glob_to_regex(path))
     return "|".join(sorted(regexes)) or None
@@ -81,9 +81,9 @@ class Owners:
                 with urllib.request.urlopen(OWNERS_URL, timeout=60) as resp:
                     self.data = yaml.safe_load(resp)
         except (OSError, urllib.error.URLError) as e:
-            raise OwnersError(f"cannot read owners.yaml: {e}")
+            raise OwnersError(f"cannot read owners.yaml: {e}") from e
         except yaml.YAMLError as e:
-            raise OwnersError(f"cannot parse owners.yaml: {e}")
+            raise OwnersError(f"cannot parse owners.yaml: {e}") from e
 
     def _path_sections(self, label: str) -> list[dict[str, Any]]:
         entries = [e for e in self.data["subsystems"] if e.get("labels", {}).get("name") == label]

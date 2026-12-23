@@ -85,10 +85,10 @@ class _Group(click.Group):
         try:
             return super().invoke(ctx)
         except (BackportError, OwnersError, KerneloscopeError) as e:
-            raise click.ClickException(str(e))
+            raise click.ClickException(str(e)) from e
         except subprocess.CalledProcessError as e:
             stderr = e.stderr.strip() if isinstance(e.stderr, str) else ""
-            raise click.ClickException(f"{' '.join(e.cmd)} failed: {stderr}")
+            raise click.ClickException(f"{' '.join(e.cmd)} failed: {stderr}") from e
 
 
 def _collect(
@@ -108,15 +108,15 @@ def _collect(
         # no path filter would make kerneloscope return the whole tree
         raise click.ClickException(f"no paths for {' '.join(labels)} in owners.yaml, use --path")
     cands = Collector(
-        pf.kerneloscope,
-        pf.repo.workdir,
-        pf.tree,
-        pf.tag,
-        pf.remote,
-        pf.ref,
-        include,
-        exclude,
-        load_excluded(pf.tree),
+        kscope=pf.kerneloscope,
+        repo_path=pf.repo.workdir,
+        tree=pf.tree,
+        tag=pf.tag,
+        remote=pf.remote,
+        ref=pf.ref,
+        include=include,
+        exclude=exclude,
+        excluded=load_excluded(pf.tree),
         with_series=series,
     ).collect()
     if pf.cves:
@@ -259,7 +259,3 @@ def sync(
     click.echo(f"Applied {len(shas)} commits.")
     if review:
         click.echo(f"{review} commits are left for review, see subsync plan.")
-
-
-if __name__ == "__main__":
-    cli()

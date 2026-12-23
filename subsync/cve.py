@@ -36,7 +36,7 @@ class Vulns:
         except OSError as e:
             raise VulnsError(
                 f"cannot read {published} ({e.strerror}), is {self.path} a vulns clone ({VULNS_URL})?"
-            )
+            ) from e
 
     def __len__(self) -> int:
         """Number of published CVEs."""

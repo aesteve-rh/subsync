@@ -7,6 +7,7 @@ import json
 import re
 import urllib.error
 import urllib.request
+from functools import cached_property
 from typing import Any
 
 SERVER = "https://kerneloscope.engineering.redhat.com/rpc"
@@ -23,7 +24,6 @@ class KerneloscopeError(Exception):
 class Kerneloscope:
     def __init__(self, server: str = SERVER) -> None:
         self.server = server
-        self._trees: Trees | None = None
 
     def call(self, name: str, **kwargs: Any) -> Any:
         data = json.dumps({k: v for k, v in kwargs.items() if v is not None}).encode()
@@ -37,9 +37,9 @@ class Kerneloscope:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
                 result = json.load(resp)
         except urllib.error.HTTPError as e:  # subclass of URLError, catch first
-            raise KerneloscopeError(f"kerneloscope server returned error: {e}")
+            raise KerneloscopeError(f"kerneloscope server returned error: {e}") from e
         except (urllib.error.URLError, TimeoutError) as e:
-            raise KerneloscopeError(f"cannot connect to kerneloscope, are you on VPN? {e}")
+            raise KerneloscopeError(f"cannot connect to kerneloscope, are you on VPN? {e}") from e
         if "error" in result:
             raise KerneloscopeError(f"kerneloscope server returned error: {result['error']}")
         if "result" not in result:
@@ -56,10 +56,10 @@ class Kerneloscope:
             result.extend(page)
             kwargs["next"] = page[-1][next_field]
 
+    @cached_property
     def trees(self) -> Trees:
-        if self._trees is None:
-            self._trees = {t["name"]: t for t in self.call("get_trees")}
-        return self._trees
+        """All trees kerneloscope knows, fetched once."""
+        return {t["name"]: t for t in self.call("get_trees")}
 
 
 def repo_major(url: str) -> int | None:
