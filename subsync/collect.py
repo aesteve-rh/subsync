@@ -1,0 +1,243 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Collection logic based on subsys-commits.py from the kernel utils tools repo,
+# (c) 2022 Red Hat, Inc.; author: Jiri Benc <jbenc@redhat.com>
+"""Build the list of upstream commits to backport for a subsystem."""
+
+import configparser
+import os
+import re
+import subprocess
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+import pygit2
+
+from .kerneloscope import Kerneloscope, Row
+
+Status = Literal["apply", "review", "skip"]
+APPLY: Status = "apply"
+REVIEW: Status = "review"
+SKIP: Status = "skip"
+
+FIXES_RE = re.compile(r"^Fixes:", re.MULTILINE)
+
+# get_missing_fixes kind -> (source, status, reason); other kinds are ignored
+FIX_KINDS: dict[str, tuple[str, Status, str]] = {
+    "f": ("fix", APPLY, ""),
+    "r": ("revert", APPLY, ""),
+    "": ("mention", REVIEW, "mentions a candidate"),
+}
+
+
+@dataclass
+class Candidate:
+    sha: str
+    subject: str
+    source: str  # path, postfix, posttag, series, fix, revert, mention
+    trees: list[str]
+    status: Status = APPLY
+    reason: str = ""
+    fixed_by: list[str] = field(default_factory=list)  # 12 char shas fixing this commit
+    fixes: list[str] = field(default_factory=list)  # candidate shas this commit fixes
+
+    @property
+    def short(self) -> str:
+        return self.sha[:12]
+
+
+def excludes_path() -> Path:
+    """The exclude list shared with subsys-commits.py."""
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return Path(base) / "subsys-commits.excludes"
+
+
+def _version(name: str) -> tuple[int, ...] | None:
+    m = re.fullmatch(r"rhel-(\d+(?:\.\d+)*)", name)
+    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+
+
+def load_excluded(tree: str, path: str | Path | None = None) -> set[str]:
+    """Excluded sha prefixes for TREE, with subsys-commits.py semantics.
+
+    Sections: "all", the exact tree name, and numbered releases of the same
+    major up to the tree's own version (rhel-10.2 applies to rhel-10.4).
+    """
+    cfg = configparser.ConfigParser(allow_no_value=True, default_section="")
+    cfg.read(path or excludes_path())
+    mine = _version(tree)
+    excluded: set[str] = set()
+    for sect in cfg.sections():
+        v = _version(sect)
+        if sect in ("all", tree) or (v and mine and v[0] == mine[0] and v <= mine):
+            excluded.update(cfg[sect].keys())
+    return excluded
+
+
+class Collector:
+    """Collect candidates from kerneloscope and classify them.
+
+    apply:  commits on the paths up to TAG, mainline fixes merged after TAG
+            (Fixes: tag), missing fixes and reverts of anything applied
+    review: partial backports, commits reverted upstream, series siblings
+            (unless with_series), mentions, post tag commits without Fixes:
+    skip:   excluded, not in mainline yet, not in the local REMOTE/REF
+    """
+
+    def __init__(
+        self,
+        kscope: Kerneloscope,
+        repo_path: str,
+        tree: str,
+        tag: str,
+        remote: str,
+        ref: str,
+        include: str | None,
+        exclude: str | None = None,
+        excluded: Iterable[str] = (),
+        with_series: bool = False,
+    ) -> None:
+        self.k = kscope
+        self.repo = pygit2.Repository(repo_path)
+        self.repo_path = repo_path
+        self.tree, self.tag = tree, tag
+        self.upstream = f"{remote}/{ref}"
+        self.include, self.exclude = include, exclude
+        self.excluded = tuple(excluded)
+        self.with_series = with_series
+        self.cands: dict[str, Candidate] = {}  # sha -> Candidate, insertion ordered
+
+    def _rev_list(self, *args: str) -> list[str]:
+        out = subprocess.run(
+            ["git", "-C", self.repo_path, "rev-list", *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        return out.split()
+
+    def _is_excluded(self, sha: str) -> bool:
+        return any(sha.startswith(e) for e in self.excluded)
+
+    def _add(
+        self, row: Row, source: str, status: Status = APPLY, reason: str = ""
+    ) -> Candidate | None:
+        sha = row["commit"]
+        if row.get("merge") or sha in self.cands:
+            return None
+        cand = Candidate(sha, row["subject"], source, row["trees"], status, reason)
+        if self._is_excluded(sha):
+            cand.status, cand.reason = SKIP, "excluded (subsys-commits.excludes)"
+        self.cands[sha] = cand
+        return cand
+
+    def _path_commits(self, top: str | None = None) -> list[Row]:
+        return self.k.call_list(
+            "commit_list",
+            tree_special="UPSTREAM",
+            notin=self.tree,
+            path=self.include,
+            excl=self.exclude,
+            top=top,
+            options=["partial"],
+            commit_with_subject=True,
+        )
+
+    def _demote_orphan_fixes(self) -> None:
+        """A fix is only applied if something it fixes is applied too."""
+        targets: dict[str, list[str]] = {}  # fix short sha -> shas it fixes
+        for cand in self.cands.values():
+            for fix in cand.fixed_by:
+                targets.setdefault(fix, []).append(cand.sha)
+        for cand in self.cands.values():
+            cand.fixes = targets.get(cand.short, [])
+        changed = True
+        while changed:  # fixes of fixes: propagate until stable
+            changed = False
+            for cand in self.cands.values():
+                if cand.source not in ("fix", "revert") or cand.status != APPLY:
+                    continue
+                fixed = [self.cands[t] for t in targets.get(cand.short, ()) if t in self.cands]
+                if fixed and not any(f.status == APPLY for f in fixed):
+                    cand.status, cand.reason = REVIEW, "fixes a commit under review"
+                    changed = True
+
+    def _selected(self) -> list[str]:
+        return [c.sha for c in self.cands.values() if c.status != SKIP]
+
+    def _topo_order(self) -> dict[str, int]:
+        """Position of each local upstream commit since the tree base, oldest first."""
+        origin = self.k.trees()[self.tree].get("origin")
+        span = f"{origin}..{self.upstream}" if origin else self.upstream
+        return {sha: i for i, sha in enumerate(self._rev_list("--topo-order", "--reverse", span))}
+
+    def _add_up_to_tag(self) -> None:
+        """Commits on the paths up to the tag."""
+        for row in self._path_commits(top=self.tag):
+            cand = self._add(row, "path")
+            if cand and row.get("is_partial"):
+                cand.status, cand.reason = REVIEW, "partially backported already"
+            elif cand and row.get("is_reverted"):
+                cand.status, cand.reason = REVIEW, "reverted upstream"
+
+    def _add_post_tag(self) -> None:
+        """Commits on the paths after the tag: mainline fixes apply, the rest is reviewed."""
+        post_tag = set(self._rev_list(f"{self.tag}..{self.upstream}"))
+        for row in self._path_commits():
+            if row["merge"] or row["commit"] in self.cands or row["commit"] not in post_tag:
+                continue
+            obj = self.repo.get(row["commit"])
+            if isinstance(obj, pygit2.Commit) and FIXES_RE.search(obj.message):
+                self._add(row, "postfix")
+            else:
+                self._add(row, "posttag", REVIEW, "after the tag, no Fixes: tag")
+
+    def _add_series(self) -> None:
+        """Other commits of upstream series that are already selected in part."""
+        for row in self.k.call(
+            "get_missing_series",
+            tree=self.tree,
+            commits=self._selected(),
+            commit_with_subject=True,
+        ):
+            if row["added"] and not row["included"]:
+                if self.with_series:
+                    self._add(row, "series")
+                else:
+                    self._add(row, "series", REVIEW, "series sibling")
+
+    def _add_fixes(self) -> None:
+        """Missing fixes, reverts and mentions of anything selected."""
+        for row in self.k.call(
+            "get_missing_fixes",
+            tree=self.tree,
+            commits=self._selected(),
+            commit_with_subject=True,
+        ):
+            if row["kind"] in FIX_KINDS:
+                self._add(row, *FIX_KINDS[row["kind"]])
+            existing = self.cands.get(row["commit"])
+            if existing:
+                existing.fixed_by = row.get("fixes", [])
+        self._demote_orphan_fixes()
+
+    def _skip_unfetchable(self, order: dict[str, int]) -> None:
+        """Anything git-backport cannot fetch from the upstream ref is skipped."""
+        for cand in self.cands.values():
+            if cand.status == SKIP:
+                continue
+            if "linux" not in cand.trees:
+                cand.status, cand.reason = SKIP, f"not in mainline yet ({', '.join(cand.trees)})"
+            elif cand.sha not in order:
+                cand.status, cand.reason = SKIP, f"not in local {self.upstream}, fetch it"
+
+    def collect(self) -> list[Candidate]:
+        order = self._topo_order()
+        # order matters: series and fixes are looked up for what is selected so far
+        self._add_up_to_tag()
+        self._add_post_tag()
+        self._add_series()
+        self._add_fixes()
+        self._skip_unfetchable(order)
+        return sorted(self.cands.values(), key=lambda c: order.get(c.sha, len(order)))

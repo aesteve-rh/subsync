@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Preflight checks: dependencies, repo state, refs, kerneloscope tree, vulns repo."""
+
+import re
+import shutil
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+import click
+import pygit2
+
+from . import config
+from .kerneloscope import Kerneloscope, KerneloscopeError, infer_tree
+from .owners import Owners, OwnersError
+
+VULNS_URL = "https://git.kernel.org/pub/scm/linux/security/vulns.git"
+
+Check = tuple[str, Callable[[], str]]  # (name, fn returning a detail string)
+Result = tuple[str, bool, str]  # (name, ok, detail or error)
+
+
+class CheckError(Exception):
+    """A failed check."""
+
+
+def jira_url(ticket: str) -> str:
+    return config.JIRA_URL.format(ticket=ticket)
+
+
+class Preflight:
+    """Runs every check, collecting all failures instead of stopping at the first."""
+
+    def __init__(
+        self,
+        remote: str = config.DEFAULT_REMOTE,
+        ref: str = config.DEFAULT_REF,
+        tag: str | None = None,
+        tree: str | None = None,
+        jira: str | None = None,
+        vulns: str | None = None,
+        owners: str | None = None,
+        need_owners: bool = True,
+        apply: bool = True,
+        path: str = ".",
+    ) -> None:
+        self.apply = apply  # False: read only use (plan), skip apply checks
+        self.remote, self.ref, self.tag = remote, ref, tag
+        self.tree_override, self.jira, self.vulns = tree, jira, vulns
+        self.owners_path, self.need_owners = owners, need_owners
+        self.path = path
+        self.repo: pygit2.Repository | None = None
+        self.branch: str | None = None
+        self.tree: str | None = None  # resolved kerneloscope tree name
+        self.owners: Owners | None = None  # loaded owners.yaml
+        self.kerneloscope = Kerneloscope()
+
+    def checks(self) -> list[Check]:
+        checks: list[Check] = [("git", lambda: self._binary("git"))]
+        if self.apply:
+            checks.append(("git-backport", lambda: self._binary("git-backport")))
+        checks.append(("repository", self.check_repo))
+        if self.apply:
+            checks.append(("git identity", self.check_identity))
+            checks.append(("clean worktree", self.check_clean))
+        checks.append((f"remote {self.remote}", self.check_remote))
+        checks.append((f"{self.remote}/{self.ref}", self.check_ref))
+        if self.tag:
+            checks.append((f"tag {self.tag}", self.check_tag))
+        checks.append(("kerneloscope tree", self.check_tree))
+        if self.need_owners:
+            checks.append(("owners.yaml", self.check_owners))
+        if self.apply:
+            checks.append(("vulns repo", self.check_vulns))
+        if self.jira:
+            checks.append(("jira ticket", self.check_jira))
+        return checks
+
+    def run(self) -> list[Result]:
+        results: list[Result] = []
+        for name, fn in self.checks():
+            try:
+                results.append((name, True, fn()))
+            except CheckError as e:
+                results.append((name, False, str(e)))
+        return results
+
+    # individual checks: return a detail string or raise CheckError
+
+    @staticmethod
+    def _binary(name: str) -> str:
+        path = shutil.which(name)
+        if not path:
+            raise CheckError(f"{name} not found in PATH")
+        return path
+
+    def _repo(self) -> pygit2.Repository:
+        if self.repo is None:
+            raise CheckError("no repository")
+        return self.repo
+
+    def check_repo(self) -> str:
+        found = pygit2.discover_repository(self.path)
+        if not found:
+            raise CheckError(f"{Path(self.path).resolve()} is not in a git repository")
+        self.repo = pygit2.Repository(found)
+        if self.repo.head_is_detached:
+            raise CheckError("detached HEAD, checkout a branch first")
+        self.branch = self.repo.head.shorthand
+        return f"branch {self.branch}"
+
+    def check_identity(self) -> str:
+        cfg = self._repo().config
+        try:
+            return f"{cfg['user.name']} <{cfg['user.email']}>"
+        except KeyError:
+            raise CheckError("user.name / user.email not set (git-backport needs both)")
+
+    def check_clean(self) -> str:
+        if self._repo().status(untracked_files="no"):
+            raise CheckError("tracked changes present, commit or stash first")
+        return "no tracked changes"
+
+    def check_remote(self) -> str:
+        try:
+            url = self._repo().remotes[self.remote].url
+        except KeyError:
+            raise CheckError(f"no remote named {self.remote}")
+        if url is None:
+            raise CheckError(f"remote {self.remote} has no URL")
+        return url
+
+    def _short(self, refname: str, hint: str) -> str:
+        ref = self._repo().references.get(refname)
+        if ref is None:
+            raise CheckError(f"{refname} not found, {hint}")
+        return str(ref.peel(pygit2.Commit).id)[:12]
+
+    def check_ref(self) -> str:
+        sha = self._short(f"refs/remotes/{self.remote}/{self.ref}", f"run: git fetch {self.remote}")
+        return f"@ {sha}"
+
+    def check_tag(self) -> str:
+        sha = self._short(f"refs/tags/{self.tag}", f"run: git fetch {self.remote} --tags")
+        return f"@ {sha}"
+
+    def check_tree(self) -> str:
+        try:
+            trees = self.kerneloscope.trees()
+        except KerneloscopeError as e:
+            raise CheckError(f"{e} (server unreachable? VPN?)")
+        if self.tree_override:
+            if self.tree_override not in trees:
+                raise CheckError(f"kerneloscope knows no tree {self.tree_override}")
+            self.tree = self.tree_override
+            return self.tree
+        repo = self._repo()
+        branch = repo.branches.local.get(self.branch) if self.branch else None
+        upstream = branch.upstream if branch else None
+        if upstream is None:
+            raise CheckError(f"branch {self.branch} tracks nothing, pass --tree")
+        remote_branch = upstream.branch_name.removeprefix(upstream.remote_name + "/")
+        url = repo.remotes[upstream.remote_name].url or ""
+        self.tree = infer_tree(trees, url, remote_branch)
+        if not self.tree:
+            raise CheckError(
+                f"no kerneloscope tree matches {upstream.branch_name} ({url}), pass --tree"
+            )
+        return f"{self.tree} (from {upstream.branch_name})"
+
+    def check_owners(self) -> str:
+        try:
+            self.owners = Owners(self.owners_path)
+        except OwnersError as e:
+            raise CheckError(f"{e}, pass --owners or SUBSYNC_OWNERS")
+        source = self.owners_path or "downloaded from the documentation repo"
+        return f"{len(self.owners.data['subsystems'])} subsystems, {source}"
+
+    def check_vulns(self) -> str:
+        if not self.vulns:
+            raise CheckError(f"not set, pass --vulns or SUBSYNC_VULNS (clone {VULNS_URL})")
+        published = Path(self.vulns) / "cve" / "published"
+        if not published.is_dir():
+            raise CheckError(f"{published} missing, is {self.vulns} a vulns checkout?")
+        count = sum(1 for _ in published.glob("*/*.sha1"))
+        head = pygit2.Repository(self.vulns).head.peel(pygit2.Commit)
+        days = int((time.time() - head.commit_time) // 86400)
+        stale = f", run: git -C {self.vulns} pull" if days > 7 else ""
+        return f"{count} CVEs, updated {days} days ago{stale}"
+
+    def check_jira(self) -> str:
+        if not self.jira or not re.fullmatch(r"[A-Z]+-\d+", self.jira):
+            raise CheckError(f"bad Jira ticket ID {self.jira} (want e.g. RHEL-317768)")
+        return jira_url(self.jira)
+
+
+def preflight(pf: Preflight) -> None:
+    """Raise click.ClickException listing every failed check."""
+    failed = [(n, d) for n, ok, d in pf.run() if not ok]
+    if failed:
+        msg = "\n".join(f"  {n}: {d}" for n, d in failed)
+        raise click.ClickException(f"preflight failed:\n{msg}")
+
+
+def doctor(pf: Preflight) -> bool:
+    """Print check results; return True if any failed."""
+    results = pf.run()
+    for name, ok, detail in results:
+        mark = click.style("✓", fg="green") if ok else click.style("✗", fg="red")
+        click.echo(f"{mark} {name}: {detail}")
+    return any(not ok for _, ok, _ in results)

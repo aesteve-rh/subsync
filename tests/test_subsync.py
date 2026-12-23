@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Sanity tests. Run: PYTHONPATH=. python3 tests/test_subsync.py (or pytest)."""
+
+import os
+import tempfile
+
+from subsync import checks
+from subsync.collect import load_excluded
+from subsync.kerneloscope import infer_tree, repo_major
+from subsync.owners import glob_to_regex, paths_to_regex
+
+MIRRORS = "https://gitlab.cee.redhat.com/kmaint/mirrors"
+TREES = {
+    "audit": {"url": "https://git.kernel.org/pub/scm/linux/kernel/git/pcmoore/audit.git#main"},
+    "rhel-10-ivos-qualcomm": {"url": f"{MIRRORS}/kernel-rhel10.git#main-ivos-qualcomm"},
+    "rhel-10.4": {"url": f"{MIRRORS}/kernel-rhel10.git#main"},
+    "rhel-9.10": {"url": f"{MIRRORS}/kernel-rhel9.git#main"},
+}
+CS10 = "git@gitlab.com:redhat/centos-stream/src/kernel/centos-stream-10.git"
+
+
+def test_repo_major() -> None:
+    assert repo_major(CS10) == 10
+    assert repo_major("https://gitlab.com/redhat/rhel/src/kernel/rhel-10.git") == 10
+    assert repo_major(f"{MIRRORS}/kernel-rhel9.git") == 9
+    assert repo_major("https://github.com/torvalds/linux.git") is None
+
+
+def test_infer_tree() -> None:
+    assert infer_tree(TREES, CS10, "main-ivos-qualcomm") == "rhel-10-ivos-qualcomm"
+    assert infer_tree(TREES, CS10, "main") == "rhel-10.4"  # not rhel-9.10
+    assert infer_tree(TREES, CS10, "main-aie-nv") is None
+    assert infer_tree(TREES, "https://github.com/torvalds/linux.git", "main") is None
+
+
+def test_glob_to_regex() -> None:
+    assert glob_to_regex("net/can/") == "^net/can/"
+    assert glob_to_regex("include/uapi/linux/can.h") == "^include/uapi/linux/can\\.h$"
+    assert glob_to_regex("drivers/net/can/*.c") == "^drivers/net/can/[^/]*\\.c$"
+    # devicetree names carry a vendor prefix with a comma (owners.yaml has these)
+    assert (
+        glob_to_regex("Documentation/devicetree/bindings/net/fsl,enetc*.yaml")
+        == "^Documentation/devicetree/bindings/net/fsl,enetc[^/]*\\.yaml$"
+    )
+
+
+def test_paths_to_regex() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(os.path.join(d, "net/can"))
+        # directory without trailing slash still matches everything below it
+        assert (
+            paths_to_regex(["net/can", "include/linux/can.h"], d)
+            == "^include/linux/can\\.h$|^net/can/"
+        )
+
+
+def test_load_excluded() -> None:
+    with tempfile.NamedTemporaryFile("w", suffix=".excludes", delete=False) as f:
+        f.write(
+            "[all]\naaa\n\n[rhel-10.2]\nbbb\n\n[rhel-10.5]\nccc\n\n"
+            "[rhel-9.4]\nddd\n\n[rhel-10-ivos-qualcomm]\neee\n"
+        )
+    try:
+        assert load_excluded("rhel-10.4", f.name) == {"aaa", "bbb"}
+        assert load_excluded("rhel-10-ivos-qualcomm", f.name) == {"aaa", "eee"}
+    finally:
+        os.unlink(f.name)
+
+
+def test_jira_url() -> None:
+    assert checks.jira_url("RHEL-317768") == "https://redhat.atlassian.net/browse/RHEL-317768"
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_"):
+            fn()
+    print("ok")

@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[project]
+name = "subsync"
+description = "Sync a kernel subsystem to an upstream tag via kerneloscope and git-backport"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+dependencies = [
+    "click>=8",
+    "pygit2>=1.14",
+    "pyyaml",
+]
+dynamic = ["version"]
+
+[project.scripts]
+subsync = "subsync.cli:cli"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.dynamic]
+version = {attr = "subsync.__version__"}
+
+[tool.setuptools.packages.find]
+include = ["subsync*"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.mypy]
+strict = true
+python_version = "3.10"
