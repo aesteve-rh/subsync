@@ -41,6 +41,7 @@ class Candidate:
     reason: str = ""
     fixed_by: list[str] = field(default_factory=list)  # 12 char shas fixing this commit
     fixes: list[str] = field(default_factory=list)  # candidate shas this commit fixes
+    cves: list[str] = field(default_factory=list)  # CVE IDs this commit fixes
 
     @property
     def short(self) -> str:

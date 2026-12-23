@@ -52,7 +52,7 @@ _vulns = click.option(
     "--vulns",
     envvar="SUBSYNC_VULNS",
     type=click.Path(file_okay=False),
-    help="Local clone of the kernel vulns repo [env: SUBSYNC_VULNS].",
+    help="Local clone of the kernel vulns repo, to tag CVE fixes [env: SUBSYNC_VULNS].",
 )
 
 _selection = _options(
@@ -106,7 +106,7 @@ def _collect(
     if include is None:
         # no path filter would make kerneloscope return the whole tree
         raise click.ClickException(f"no paths for {' '.join(labels)} in owners.yaml, use --path")
-    return Collector(
+    cands = Collector(
         pf.kerneloscope,
         pf.repo.workdir,
         pf.tree,
@@ -118,19 +118,27 @@ def _collect(
         load_excluded(pf.tree),
         with_series=series,
     ).collect()
+    if pf.cves:
+        for c in cands:
+            c.cves = pf.cves.lookup(c.sha)
+    return cands
 
 
 def _print_plan(cands: list[Candidate], what: str, pf: checks.Preflight) -> None:
     click.echo(f"{what} on {pf.tree}: up to {pf.tag}, plus mainline fixes in {pf.remote}/{pf.ref}")
     for status in (APPLY, REVIEW, SKIP):
         group = [c for c in cands if c.status == status]
-        click.secho(f"\n{status} ({len(group)})", bold=True)
+        cves = sum(1 for c in group if c.cves)
+        count = f"{len(group)}, {cves} fixing CVEs" if pf.cves else f"{len(group)}"
+        click.secho(f"\n{status} ({count})", bold=True)
         for c in group:
-            note = c.reason
+            notes = [*c.cves]
             if c.fixes:
-                fixes = "fixes " + ", ".join(s[:12] for s in c.fixes)
-                note = f"{fixes}; {note}" if note else fixes
-            click.echo(f"  {c.short} {c.source:8} {c.subject}" + (f"  [{note}]" if note else ""))
+                notes.append("fixes " + ", ".join(s[:12] for s in c.fixes))
+            if c.reason:
+                notes.append(c.reason)
+            note = f"  [{'; '.join(notes)}]" if notes else ""
+            click.echo(f"  {c.short} {c.source:8} {c.subject}{note}")
 
 
 def _require_selection(tag: str | None, labels: tuple[str, ...], paths: tuple[str, ...]) -> None:
@@ -165,6 +173,7 @@ def doctor(
 
 @cli.command()
 @_common
+@_vulns
 @_selection
 @click.option("--ids", is_flag=True, help="Print only the full shas to apply, in order.")
 def plan(
@@ -173,6 +182,7 @@ def plan(
     tag: str | None,
     tree: str | None,
     owners: str | None,
+    vulns: str | None,
     labels: tuple[str, ...],
     paths: tuple[str, ...],
     series: bool,
@@ -186,6 +196,7 @@ def plan(
         tag=tag,
         tree=tree,
         owners=owners,
+        vulns=vulns,
         need_owners=bool(labels),
         apply=False,
     )

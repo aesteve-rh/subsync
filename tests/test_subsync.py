@@ -6,6 +6,7 @@ import tempfile
 
 from subsync import checks
 from subsync.collect import load_excluded
+from subsync.cve import Vulns, VulnsError
 from subsync.kerneloscope import infer_tree, repo_major
 from subsync.owners import glob_to_regex, paths_to_regex
 
@@ -65,6 +66,30 @@ def test_load_excluded() -> None:
         assert load_excluded("rhel-10-ivos-qualcomm", f.name) == {"aaa", "eee"}
     finally:
         os.unlink(f.name)
+
+
+def test_vulns() -> None:
+    a, b, c = "a" * 40, "b" * 40, "c" * 40
+    with tempfile.TemporaryDirectory() as d:
+        year = os.path.join(d, "cve", "published", "2024")
+        os.makedirs(year)
+        for cve, shas in {
+            "CVE-2024-38547": [a],
+            "CVE-2024-5670": [a, b],  # several fix commits, sorts first by number
+            "CVE-2024-100": [c],
+        }.items():
+            with open(os.path.join(year, f"{cve}.sha1"), "w") as f:
+                f.write("\n".join(shas) + "\n")
+        vulns = Vulns(d)
+        assert vulns.lookup(a) == ["CVE-2024-5670", "CVE-2024-38547"]
+        assert vulns.lookup(b) == ["CVE-2024-5670"]
+        assert vulns.lookup("d" * 40) == []
+        assert len(vulns) == 3
+    try:
+        Vulns("/nonexistent")
+        raise AssertionError("expected VulnsError")
+    except VulnsError:
+        pass
 
 
 def test_jira_url() -> None:

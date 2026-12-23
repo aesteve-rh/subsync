@@ -11,10 +11,9 @@ import click
 import pygit2
 
 from . import config
+from .cve import VULNS_URL, Vulns, VulnsError
 from .kerneloscope import Kerneloscope, KerneloscopeError, infer_tree
 from .owners import Owners, OwnersError
-
-VULNS_URL = "https://git.kernel.org/pub/scm/linux/security/vulns.git"
 
 Check = tuple[str, Callable[[], str]]  # (name, fn returning a detail string)
 Result = tuple[str, bool, str]  # (name, ok, detail or error)
@@ -53,6 +52,7 @@ class Preflight:
         self.branch: str | None = None
         self.tree: str | None = None  # resolved kerneloscope tree name
         self.owners: Owners | None = None  # loaded owners.yaml
+        self.cves: Vulns | None = None  # loaded vulns index
         self.kerneloscope = Kerneloscope()
 
     def checks(self) -> list[Check]:
@@ -70,7 +70,7 @@ class Preflight:
         checks.append(("kerneloscope tree", self.check_tree))
         if self.need_owners:
             checks.append(("owners.yaml", self.check_owners))
-        if self.apply:
+        if self.apply or self.vulns:  # optional for plan
             checks.append(("vulns repo", self.check_vulns))
         if self.jira:
             checks.append(("jira ticket", self.check_jira))
@@ -179,14 +179,17 @@ class Preflight:
     def check_vulns(self) -> str:
         if not self.vulns:
             raise CheckError(f"not set, pass --vulns or SUBSYNC_VULNS (clone {VULNS_URL})")
-        published = Path(self.vulns) / "cve" / "published"
-        if not published.is_dir():
-            raise CheckError(f"{published} missing, is {self.vulns} a vulns checkout?")
-        count = sum(1 for _ in published.glob("*/*.sha1"))
-        head = pygit2.Repository(self.vulns).head.peel(pygit2.Commit)
+        try:
+            self.cves = Vulns(self.vulns)
+        except VulnsError as e:
+            raise CheckError(str(e))
+        try:
+            head = pygit2.Repository(self.vulns).head.peel(pygit2.Commit)
+        except pygit2.GitError:
+            return f"{len(self.cves)} CVEs, not a git clone, cannot tell its age"
         days = int((time.time() - head.commit_time) // 86400)
         stale = f", run: git -C {self.vulns} pull" if days > 7 else ""
-        return f"{count} CVEs, updated {days} days ago{stale}"
+        return f"{len(self.cves)} CVEs, updated {days} days ago{stale}"
 
     def check_jira(self) -> str:
         if not self.jira or not re.fullmatch(r"[A-Z]+-\d+", self.jira):
