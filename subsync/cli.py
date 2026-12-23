@@ -8,6 +8,7 @@ from typing import Any, TypeVar
 import click
 
 from . import __version__, checks, config
+from .backport import BackportError, backport
 from .collect import APPLY, REVIEW, SKIP, Candidate, Collector, load_excluded
 from .kerneloscope import KerneloscopeError
 from .owners import OwnersError, paths_to_regex
@@ -83,7 +84,7 @@ class _Group(click.Group):
     def invoke(self, ctx: click.Context) -> Any:
         try:
             return super().invoke(ctx)
-        except (OwnersError, KerneloscopeError) as e:
+        except (BackportError, OwnersError, KerneloscopeError) as e:
             raise click.ClickException(str(e))
         except subprocess.CalledProcessError as e:
             stderr = e.stderr.strip() if isinstance(e.stderr, str) else ""
@@ -156,7 +157,7 @@ def cli() -> None:
     Builds the backport list for a subsystem (owners.yaml LABELS and/or
     paths) up to TAG, plus mainline fixes, missing fixes and series siblings
     found via kerneloscope, then applies it with git-backport under a Jira
-    ticket, tagging CVE fixes.
+    ticket.
     """
 
 
@@ -215,6 +216,7 @@ def plan(
 @_vulns
 @_selection
 @click.option("-j", "--jira", required=True, help="Jira ticket ID, e.g. RHEL-317768.")
+@click.option("-y", "--yes", is_flag=True, help="Apply without asking for confirmation.")
 def sync(
     remote: str,
     ref: str,
@@ -226,8 +228,9 @@ def sync(
     paths: tuple[str, ...],
     series: bool,
     jira: str,
+    yes: bool,
 ) -> None:
-    """Sync a subsystem to TAG under JIRA."""
+    """Apply the plan to the current branch with git-backport, under JIRA."""
     _require_selection(tag, labels, paths)
     pf = checks.Preflight(
         remote=remote,
@@ -240,7 +243,22 @@ def sync(
         need_owners=bool(labels),
     )
     checks.preflight(pf)
-    raise click.ClickException("apply step not implemented yet, use `subsync plan`")
+    cands = _collect(pf, labels, paths, series)
+    shas = [c.sha for c in cands if c.status == APPLY]
+    review = sum(1 for c in cands if c.status == REVIEW)
+    if not shas:
+        raise click.ClickException("nothing to apply, see subsync plan")
+    cves = sum(1 for c in cands if c.status == APPLY and c.cves)
+    click.echo(
+        f"{' '.join(labels + paths)} on {pf.tree}: {len(shas)} commits to apply "
+        f"({cves} fixing CVEs) on branch {pf.branch}, under {jira}"
+    )
+    if not yes:
+        click.confirm("Apply?", abort=True)
+    backport(shas, pf.remote, pf.ref, checks.jira_url(jira))
+    click.echo(f"Applied {len(shas)} commits.")
+    if review:
+        click.echo(f"{review} commits are left for review, see subsync plan.")
 
 
 if __name__ == "__main__":

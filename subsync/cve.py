@@ -26,12 +26,17 @@ class Vulns:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         published = self.path / "cve" / "published"
-        if not published.is_dir():
-            raise VulnsError(f"{published} missing, is {self.path} a vulns clone ({VULNS_URL})?")
         self.cves: dict[str, list[str]] = {}
-        for f in sorted(published.glob("*/CVE-*.sha1"), key=_cve_key):
-            for sha in f.read_text().split():
-                self.cves.setdefault(sha, []).append(f.stem)
+        try:
+            # iterdir, unlike glob, fails on a missing directory instead of finding nothing
+            files = [f for year in published.iterdir() for f in year.glob("CVE-*.sha1")]
+            for f in sorted(files, key=_cve_key):
+                for sha in f.read_text().split():
+                    self.cves.setdefault(sha, []).append(f.stem)
+        except OSError as e:
+            raise VulnsError(
+                f"cannot read {published} ({e.strerror}), is {self.path} a vulns clone ({VULNS_URL})?"
+            )
 
     def __len__(self) -> int:
         """Number of published CVEs."""

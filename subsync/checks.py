@@ -11,6 +11,7 @@ import click
 import pygit2
 
 from . import config
+from .backport import pending
 from .cve import VULNS_URL, Vulns, VulnsError
 from .kerneloscope import Kerneloscope, KerneloscopeError, infer_tree
 from .owners import Owners, OwnersError
@@ -63,8 +64,11 @@ class Preflight:
         if self.apply:
             checks.append(("git identity", self.check_identity))
             checks.append(("clean worktree", self.check_clean))
+            checks.append(("no backport in progress", self.check_not_pending))
         checks.append((f"remote {self.remote}", self.check_remote))
         checks.append((f"{self.remote}/{self.ref}", self.check_ref))
+        if self.apply:
+            checks.append((f"local branch {self.ref}", self.check_local_ref))
         if self.tag:
             checks.append((f"tag {self.tag}", self.check_tag))
         checks.append(("kerneloscope tree", self.check_tree))
@@ -130,15 +134,40 @@ class Preflight:
             raise CheckError(f"remote {self.remote} has no URL")
         return url
 
+    def _commit(self, refname: str, missing: str) -> pygit2.Commit:
+        """The commit REFNAME points to; MISSING is the error if it does not resolve."""
+        try:
+            return self._repo().references[refname].peel(pygit2.Commit)
+        except (KeyError, ValueError):  # ValueError: invalid ref name, e.g. --tag v7..3
+            raise CheckError(missing)
+
     def _short(self, refname: str, hint: str) -> str:
-        ref = self._repo().references.get(refname)
-        if ref is None:
-            raise CheckError(f"{refname} not found, {hint}")
-        return str(ref.peel(pygit2.Commit).id)[:12]
+        return str(self._commit(refname, f"{refname} not found, {hint}").id)[:12]
 
     def check_ref(self) -> str:
         sha = self._short(f"refs/remotes/{self.remote}/{self.ref}", f"run: git fetch {self.remote}")
         return f"@ {sha}"
+
+    def check_not_pending(self) -> str:
+        reason = pending(self._repo())
+        if reason:
+            raise CheckError(reason)
+        return "none"
+
+    def check_local_ref(self) -> str:
+        """git-backport checks commits against the local branch named REF.
+
+        It must contain REMOTE/REF, which is where the plan takes commits from.
+        """
+        hint = f"run: git branch -f {self.ref} {self.remote}/{self.ref}"
+        local = self._commit(f"refs/heads/{self.ref}", f"missing (git-backport needs it), {hint}")
+        remote = self._commit(
+            f"refs/remotes/{self.remote}/{self.ref}",
+            f"cannot compare, {self.remote}/{self.ref} missing",
+        )
+        if local.id != remote.id and not self._repo().descendant_of(local.id, remote.id):
+            raise CheckError(f"behind {self.remote}/{self.ref}, {hint}")
+        return f"contains {self.remote}/{self.ref}"
 
     def check_tag(self) -> str:
         sha = self._short(f"refs/tags/{self.tag}", f"run: git fetch {self.remote} --tags")
@@ -155,12 +184,18 @@ class Preflight:
             self.tree = self.tree_override
             return self.tree
         repo = self._repo()
-        branch = repo.branches.local.get(self.branch) if self.branch else None
-        upstream = branch.upstream if branch else None
-        if upstream is None:
+        try:
+            upstream = repo.branches.local[self.branch or ""].upstream
+        except (KeyError, ValueError):
+            raise CheckError("not on a local branch, pass --tree")
+        if upstream is None:  # pygit2 has no exception for this, only None
             raise CheckError(f"branch {self.branch} tracks nothing, pass --tree")
-        remote_branch = upstream.branch_name.removeprefix(upstream.remote_name + "/")
-        url = repo.remotes[upstream.remote_name].url or ""
+        try:
+            remote_name = upstream.remote_name
+            url = repo.remotes[remote_name].url or ""
+        except (KeyError, ValueError):  # ValueError: tracks a local branch
+            raise CheckError(f"{upstream.branch_name} is not a remote branch, pass --tree")
+        remote_branch = upstream.branch_name.removeprefix(remote_name + "/")
         self.tree = infer_tree(trees, url, remote_branch)
         if not self.tree:
             raise CheckError(
