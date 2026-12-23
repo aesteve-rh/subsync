@@ -116,13 +116,14 @@ class Preflight:
             checks.append(Check("jira ticket", self.check_jira))
         return checks
 
-    def local_checks(self) -> list[Check]:
-        """For working on commits already on the branch."""
-        return [
-            Check("repository", self.check_repo),
-            Check("no backport in progress", self.check_not_pending),
-            Check("vulns repo", self.check_vulns),
-        ]
+    def local_checks(self, resume: bool = False) -> list[Check]:
+        """For working on commits already on the branch, or, with RESUME,
+        finishing a sync stopped in the middle."""
+        if resume:
+            middle = Check("git-backport", self.check_git_backport)
+        else:
+            middle = Check("no backport in progress", self.check_not_pending)
+        return [Check("repository", self.check_repo), middle, Check("vulns repo", self.check_vulns)]
 
     def run(self, checks: list[Check] | None = None) -> list[Result]:
         results = []
@@ -323,9 +324,9 @@ def preflight(pf: Preflight) -> Context:
     return pf.context()
 
 
-def local_preflight(pf: Preflight) -> LocalContext:
+def local_preflight(pf: Preflight, resume: bool = False) -> LocalContext:
     """Run the repository only checks and return what they resolved."""
-    _raise_failed(pf.run(pf.local_checks()))
+    _raise_failed(pf.run(pf.local_checks(resume)))
     if pf.repo is None or not pf.branch or pf.cves is None:
         raise RuntimeError("local checks passed without resolving the repository")
     return LocalContext(repo=pf.repo, branch=pf.branch, cves=pf.cves)

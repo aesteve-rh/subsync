@@ -40,8 +40,21 @@ Commands:
 """
 
 # Answers --help like mripard's tool; commit writes an empty backport per
-# hash, in its header layout. FAIL=1 makes it stop like on a conflict.
+# hash, in its header layout. It stops like on a conflict at any hash in
+# $FAIL, leaving it and the rest queued for pending resume, which drops the
+# head of the queue as applied by hand and applies the rest.
 GIT_BACKPORT = f"""#!/bin/sh
+state="$(git rev-parse --git-dir)/git-backport/state.json"
+apply() {{
+    for s; do
+        case " $FAIL " in *" $s "*)
+            mkdir -p "${{state%/*}}"; printf '%s\\n' "$jira" "$@" > "$state"; exit 101;;
+        esac
+        printf 'backport %s\\n\\nJIRA: %s\\nUpstream Status: {LINUX} master\\n\\ncommit %s\\n' \\
+            "$s" "$jira" "$s" | git commit -q --allow-empty -F -
+        shift
+    done
+}}
 case "$*" in
 "commit --help") cat <<"E"
 {COMMIT_HELP}E
@@ -50,13 +63,10 @@ case "$*" in
 {PENDING_HELP}E
 ;;
 "--version") echo "git-backport 0.2.0";;
+"pending resume")
+    jira=$(head -1 "$state"); set -- $(tail -n +3 "$state"); rm "$state"; apply "$@";;
 commit*)
-    [ -n "$FAIL" ] && exit 101
-    jira=$7; shift 7
-    for s; do
-        printf 'backport %s\\n\\nJIRA: %s\\nUpstream Status: {LINUX} master\\n\\ncommit %s\\n' \\
-            "$s" "$jira" "$s" | git commit -q --allow-empty -F -
-    done;;
+    jira=$7; shift 7; apply "$@";;
 esac
 """
 

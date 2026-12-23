@@ -12,6 +12,8 @@ URL = "https://github.com/mripard/git-backport"
 
 # git-backport keeps its queue here, inside the git dir
 STATE_FILE = Path("git-backport") / "state.json"
+# where the running sync started, for subsync continue to add the CVE lines
+BASE_FILE = Path("subsync-base")
 
 # The interface subsync relies on, checked by identify()
 USAGE_RE = re.compile(r"^Usage: \S*git-backport commit ", re.MULTILINE)
@@ -80,12 +82,51 @@ def command(shas: Sequence[str], remote: str, ref: str, jira_url: str) -> list[s
     return ["git-backport", "commit", "--remote", remote, "--ref", ref, "--jira", jira_url, *shas]
 
 
-def backport(shas: Sequence[str], remote: str, ref: str, jira_url: str) -> None:
-    """Apply SHAS in order on the current branch; git-backport prints its own progress."""
-    result = subprocess.run(command(shas, remote, ref, jira_url), check=False)
-    if result.returncode:
-        raise BackportError(
-            "git-backport stopped, most likely on a conflict. The remaining commits are\n"
-            "queued: resolve the conflict, run git am --continue, then\n"
-            "git-backport pending resume (git-backport pending list shows the queue)."
-        )
+STOPPED = (
+    "git-backport stopped, most likely on a conflict. Resolve it, git add the\n"
+    "files, then run subsync continue (git-backport pending list shows the queue)."
+)
+
+
+def _run(cmd: list[str]) -> None:
+    if subprocess.run(cmd, check=False).returncode:
+        raise BackportError(STOPPED)
+
+
+def backport(
+    repo: pygit2.Repository, shas: Sequence[str], remote: str, ref: str, jira_url: str
+) -> pygit2.Oid:
+    """Apply SHAS in order on the current branch and return where it started.
+
+    git-backport prints its own progress. The start is kept until forget()
+    so that resume() can return it after a conflict.
+    """
+    base = repo.head.peel(pygit2.Commit).id
+    (Path(repo.path) / BASE_FILE).write_text(f"{base}\n")
+    _run(command(shas, remote, ref, jira_url))
+    return base
+
+
+def resume(repo: pygit2.Repository) -> pygit2.Oid:
+    """Finish the git am of the conflict and apply the rest of the queue.
+
+    Returns where the sync started.
+    """
+    git_dir = Path(repo.path)
+    try:
+        base = pygit2.Oid(hex=(git_dir / BASE_FILE).read_text().strip())
+    except FileNotFoundError as e:
+        raise BackportError("no stopped subsync sync to continue") from e
+    am = ["git", "-C", repo.workdir, "am", "--continue"]
+    if (git_dir / "rebase-apply").exists() and subprocess.run(am, check=False).returncode:
+        raise BackportError("git am --continue failed, resolve the conflict first")
+    # git-backport drops the head of its queue as applied, so after a
+    # git am --skip the commit is left out, as with git am alone
+    if (git_dir / STATE_FILE).exists():
+        _run(["git-backport", "pending", "resume"])
+    return base
+
+
+def forget(repo: pygit2.Repository) -> None:
+    """Drop the start of the sync, once its CVE lines are added."""
+    (Path(repo.path) / BASE_FILE).unlink(missing_ok=True)

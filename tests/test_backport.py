@@ -1,11 +1,22 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import subprocess
 from pathlib import Path
 
 import pygit2
 import pytest
-from conftest import COMMIT_HELP, GIT_BACKPORT, git, tool
+from conftest import COMMIT_HELP, GIT_BACKPORT, commit, git, tool
 
-from subsync.backport import OPTIONS, BackportError, backport, command, identify, pending
+from subsync.backport import (
+    BASE_FILE,
+    OPTIONS,
+    BackportError,
+    backport,
+    command,
+    forget,
+    identify,
+    pending,
+    resume,
+)
 
 
 def test_command() -> None:
@@ -71,12 +82,68 @@ def test_pending(repo: Path) -> None:
     assert "pending resume" in (pending(r) or "")
 
 
+def subjects(repo: Path, n: int) -> list[str]:
+    return git(repo, "log", "--format=%s", f"-{n}").split("\n")[::-1]
+
+
 def test_backport(repo: Path, git_backport: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(repo)
-    backport(["a" * 40, "b" * 40], "upstream", "master", "https://x/RHEL-1")
-    assert git(repo, "log", "--format=%s", "-2") == f"backport {'b' * 40}\nbackport {'a' * 40}"
+    r = pygit2.Repository(str(repo))
+    start = r.head.target
+    assert backport(r, ["a" * 40, "b" * 40], "upstream", "master", "https://x/RHEL-1") == start
+    assert subjects(repo, 2) == [f"backport {'a' * 40}", f"backport {'b' * 40}"]
+    assert "JIRA: https://x/RHEL-1\n" in git(repo, "log", "-1", "--format=%B")
+    forget(r)
+    assert not (repo / ".git" / BASE_FILE).exists()
+
+
+def test_resume(repo: Path, git_backport: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(repo)
+    r = pygit2.Repository(str(repo))
+    with pytest.raises(BackportError, match="no stopped subsync sync"):
+        resume(r)
+
+    start = r.head.target
+    monkeypatch.setenv("FAIL", f"{'b' * 40} {'d' * 40}")
+    shas = [c * 40 for c in "abcde"]
+    with pytest.raises(BackportError, match="then run subsync continue"):
+        backport(r, shas, "upstream", "master", "https://x/RHEL-1")
+    assert subjects(repo, 1) == [f"backport {'a' * 40}"]
+
+    commit(repo, "resolved b")  # what git am --continue would do
+    with pytest.raises(BackportError, match="then run subsync continue"):
+        resume(r)  # stops again at d
+    commit(repo, "resolved d")
+    assert resume(r) == start
+    assert subjects(repo, 5) == [
+        f"backport {'a' * 40}", "resolved b", f"backport {'c' * 40}", "resolved d",
+        f"backport {'e' * 40}",
+    ]  # fmt: skip
+    assert pending(r) is None
     assert "JIRA: https://x/RHEL-1\n" in git(repo, "log", "-1", "--format=%B")
 
-    monkeypatch.setenv("FAIL", "1")
-    with pytest.raises(BackportError, match="git-backport pending resume"):
-        backport(["c" * 40], "upstream", "master", "https://x/RHEL-1")
+
+def test_resume_git_am(repo: Path, git_backport: str) -> None:
+    """A real git am -3 conflict: resume runs git am --continue first."""
+    (repo / "f").write_text("base\n")
+    git(repo, "add", "f")
+    commit(repo, "f")
+    (repo / "f").write_text("theirs\n")
+    patch = repo.parent / "p.patch"
+    git(repo, "commit", "-q", "-am", "theirs")
+    patch.write_text(git(repo, "format-patch", "-1", "--stdout") + "\n")
+    git(repo, "reset", "-q", "--hard", "HEAD~1")
+    (repo / "f").write_text("ours\n")
+    git(repo, "commit", "-q", "-am", "ours")
+    r = pygit2.Repository(str(repo))
+    (repo / ".git" / BASE_FILE).write_text(f"{r.head.target}\n")
+    assert subprocess.run(["git", "-C", str(repo), "am", "-3", "-q", str(patch)],
+                          capture_output=True, check=False).returncode  # fmt: skip
+
+    with pytest.raises(BackportError, match="git am --continue failed"):
+        resume(r)  # still unresolved
+    (repo / "f").write_text("resolved\n")
+    git(repo, "add", "f")
+    resume(r)
+    assert subjects(repo, 2) == ["ours", "theirs"]
+    assert (repo / "f").read_text() == "resolved\n"

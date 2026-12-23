@@ -84,6 +84,9 @@ subsync sync --tag v7.3 can -j RHEL-317768
 subsync plan --tag v7.3 can -o can.plan
 subsync sync --plan can.plan -j RHEL-317768
 
+# after resolving a conflict, apply the rest of the sync
+subsync continue
+
 # add CVE lines to backports already on the branch
 subsync cve
 ```
@@ -97,7 +100,7 @@ subsync cve
 | `--tree` | inferred | kerneloscope tree name. See [Tree inference](#tree-inference). |
 | `--series` | off | Apply whole upstream series instead of listing siblings for review. |
 | `--owners` | download | Local owners.yaml. |
-| `--vulns` | `$SUBSYNC_VULNS` | Local clone of the vulns repo. Adds CVE IDs to the plan. Required by `sync` and `cve`. |
+| `--vulns` | `$SUBSYNC_VULNS` | Local clone of the vulns repo. Adds CVE IDs to the plan. Required by `sync`, `continue` and `cve`. |
 | `-j`, `--jira` | | `sync`: Jira ticket ID, rendered as `https://redhat.atlassian.net/browse/<ID>`. |
 | `-y`, `--yes` | off | `sync`: apply without asking for confirmation. |
 | `-o`, `--output` | | `plan`: also write the plan to this file. |
@@ -171,27 +174,22 @@ git branch -f master upstream/master
 ```
 
 When a commit does not apply cleanly, git-backport stops with the
-conflict in the worktree and keeps the remaining commits queued:
+conflict in the worktree and keeps the remaining commits queued. Resolve
+it and go on with `subsync continue`, which runs `git am --continue`,
+applies the rest of the queue, and adds the CVE lines to everything the
+sync applied. If another commit conflicts, it stops again; repeat.
 
 ```bash
-# resolve the conflict, then
-git am --continue
-git-backport pending resume
+# resolve the conflict, git add the files, then
+subsync continue
 
 # or drop that commit and go on
 git am --skip
-git-backport pending resume
+subsync continue
 
 # see what is left, or give up on the rest
 git-backport pending list
 git am --abort && git-backport pending abort
-```
-
-git-backport finishes the batch on its own, so add the CVE lines once it
-is done:
-
-```bash
-subsync cve
 ```
 
 ## CVE lines
@@ -214,8 +212,10 @@ CVE: CVE-2026-143424
 Upstream Status: https://github.com/torvalds/linux.git master
 ```
 
-`subsync cve [BASE]` does this for the commits in `BASE..HEAD`. BASE
-defaults to where the current branch forked from the branch it tracks.
+`sync` and `continue` add them on their own. For backports applied
+without subsync, `subsync cve [BASE]` does this for the commits in
+`BASE..HEAD`. BASE defaults to where the current branch forked from the
+branch it tracks.
 Only the messages change: trees, authors and committers stay, so the
 worktree is not touched. The lines go where both tools named git-backport
 write their own, so `subsync cve` also works on backports made with the
@@ -258,6 +258,7 @@ need `--tree`.
 
 `cve` works on the local branch only, so it checks just the repository, that
 no git-backport queue or `git am` is in progress, and the vulns repo.
+`continue` checks the repository, git-backport and the vulns repo.
 
 ## Development
 

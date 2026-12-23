@@ -9,7 +9,7 @@ import click
 import pygit2
 
 from . import __version__, checks, config, planfile
-from .backport import BackportError, backport
+from .backport import BackportError, backport, forget, resume
 from .collect import Candidate, Collector, Status, load_excluded
 from .kerneloscope import KerneloscopeError
 from .owners import OwnersError, paths_to_regex
@@ -301,13 +301,29 @@ def sync(
     )
     if not yes:
         click.confirm("Apply?", abort=True)
-    base = ctx.repo.head.peel(pygit2.Commit).id
-    backport(shas, ctx.remote, ctx.ref, checks.jira_url(jira))
+    base = backport(ctx.repo, shas, ctx.remote, ctx.ref, checks.jira_url(jira))
     click.echo(f"Applied {len(shas)} commits.")
     if ctx.cves:  # sync requires a vulns repo, so always set here
         _print_report(add_cve_lines(ctx.repo, ctx.branch, base, ctx.cves))
+    forget(ctx.repo)
     if review:
         click.echo(f"{review} commits are left for review, see subsync plan.")
+
+
+@cli.command("continue")
+@_vulns
+def continue_(vulns: str | None) -> None:
+    """Finish a sync that stopped on a conflict, once it is resolved.
+
+    Runs git am --continue, applies the rest of the queue with
+    git-backport, and adds the CVE lines to everything the sync applied.
+    Run it again after each conflict it stops on.
+    """
+    ctx = checks.local_preflight(checks.Preflight(vulns=vulns), resume=True)
+    base = resume(ctx.repo)
+    click.echo("Applied the remaining commits.")
+    _print_report(add_cve_lines(ctx.repo, ctx.branch, base, ctx.cves))
+    forget(ctx.repo)
 
 
 @cli.command()
@@ -317,8 +333,8 @@ def cve(vulns: str | None, base: str | None) -> None:
     """Add CVE lines to the backports in BASE..HEAD.
 
     BASE defaults to where the current branch forked from the branch it
-    tracks. Run it after finishing a sync that stopped on a conflict;
-    commits that already carry their CVE lines are left as they are.
+    tracks. For backports applied without subsync sync; commits that
+    already carry their CVE lines are left as they are.
     """
     ctx = checks.local_preflight(checks.Preflight(vulns=vulns))
     head = ctx.repo.head.peel(pygit2.Commit).id

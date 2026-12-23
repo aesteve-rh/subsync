@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import runpy
-import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -177,28 +176,31 @@ def test_plan_file_errors(
     assert message.replace("PLAN", str(path)) in r.output
 
 
-def test_conflict_then_cve(
-    run: Run,
-    kernel: Kernel,
-    sync_args: list[str],
-    git_backport: str,
-    vulns_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_conflict_then_continue(
+    run: Run, kernel: Kernel, sync_args: list[str], vulns_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("FAIL", "1")
+    monkeypatch.setenv("FAIL", kernel.sha["postfix"])
     r = run("sync", "-y", *sync_args)
-    assert r.exit_code == 1 and "git-backport pending resume" in r.output
+    assert r.exit_code == 1 and "then run subsync continue" in r.output
+    # path is applied, but its CVE line waits for the end of the sync
+    assert "CVE:" not in git(kernel.path, "log", "-1", "--format=%B")
 
-    # finished by hand: the backports carry no CVE line yet
-    monkeypatch.delenv("FAIL")
-    fixes = [kernel.sha[n] for n in ("path", "postfix")]
-    subprocess.run(
-        [git_backport, "commit", "--remote", "u", "--ref", "m", "--jira", "J", *fixes], check=True
-    )
-    r = run("cve", "--vulns", str(vulns_dir))
+    commit(kernel.path, f"resolved\n\ncommit {kernel.sha['postfix']}")
+    r = run("continue", "--vulns", str(vulns_dir))
     assert r.exit_code == 0, r.output
-    assert r.output == f"Added CVE lines to 1 commits:\n  {short(kernel, 'path')} CVE-2024-1\n"
+    assert r.output == (
+        "Applied the remaining commits.\n"
+        f"Added CVE lines to 1 commits:\n  {short(kernel, 'path')} CVE-2024-1\n"
+    )
+    log = git(kernel.path, "log", "--format=%s", "origin/main..")
+    assert log.split("\n") == [
+        "backport " + kernel.sha["fix"],
+        "resolved",
+        "backport " + kernel.sha["path"],
+    ]
     assert run("cve", "--vulns", str(vulns_dir)).output == "No CVE lines to add.\n"
+    r = run("continue", "--vulns", str(vulns_dir))
+    assert r.exit_code == 1 and "no stopped subsync sync to continue" in r.output
 
 
 def test_cve_base(run: Run, kernel: Kernel, vulns_dir: Path) -> None:

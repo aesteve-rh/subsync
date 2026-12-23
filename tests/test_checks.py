@@ -250,7 +250,7 @@ def test_context_needs_a_successful_run(pf: Preflight) -> None:
     assert pf.context().tag is None
 
 
-def test_local_preflight(kernel: Kernel, vulns_dir: Path) -> None:
+def test_local_preflight(kernel: Kernel, vulns_dir: Path, git_backport: str) -> None:
     ctx = local_preflight(Preflight(vulns=str(vulns_dir), path=str(kernel.path)))
     assert ctx.branch == "work"
     assert ctx.cves.lookup(kernel.sha["path"]) == ["CVE-2024-1"]
@@ -259,3 +259,7 @@ def test_local_preflight(kernel: Kernel, vulns_dir: Path) -> None:
     (kernel.path / ".git" / "rebase-apply").mkdir()
     with pytest.raises(click.ClickException, match="no backport in progress: a git am is in"):
         local_preflight(Preflight(vulns=str(vulns_dir), path=str(kernel.path)))
+    # which is what continue expects, given git-backport
+    pf = Preflight(vulns=str(vulns_dir), path=str(kernel.path))
+    assert local_preflight(pf, resume=True).branch == "work"
+    assert [r.name for r in pf.run(pf.local_checks(resume=True))][1] == "git-backport"
