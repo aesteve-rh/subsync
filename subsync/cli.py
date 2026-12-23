@@ -9,7 +9,7 @@ import click
 
 from . import __version__, checks, config
 from .backport import BackportError, backport
-from .collect import APPLY, REVIEW, SKIP, Candidate, Collector, load_excluded
+from .collect import Candidate, Collector, Status, load_excluded
 from .kerneloscope import KerneloscopeError
 from .owners import OwnersError, paths_to_regex
 
@@ -92,45 +92,44 @@ class _Group(click.Group):
 
 
 def _collect(
-    pf: checks.Preflight, labels: tuple[str, ...], paths: tuple[str, ...], series: bool
+    ctx: checks.Context, labels: tuple[str, ...], paths: tuple[str, ...], series: bool
 ) -> list[Candidate]:
-    # preflight passed, so these are all resolved
-    assert pf.repo is not None and pf.repo.workdir and pf.tree and pf.tag
     include: str | None = None
     exclude: str | None = None
-    if labels:
-        assert pf.owners is not None
-        include, exclude = pf.owners.includes(labels), pf.owners.excludes(labels)
+    if ctx.owners:  # loaded exactly when labels are given
+        include, exclude = ctx.owners.includes(labels), ctx.owners.excludes(labels)
     if paths:
-        extra = paths_to_regex(paths, pf.repo.workdir)
+        extra = paths_to_regex(paths, ctx.workdir)
         include = f"{include}|{extra}" if include else extra
     if include is None:
         # no path filter would make kerneloscope return the whole tree
         raise click.ClickException(f"no paths for {' '.join(labels)} in owners.yaml, use --path")
     cands = Collector(
-        kscope=pf.kerneloscope,
-        repo_path=pf.repo.workdir,
-        tree=pf.tree,
-        tag=pf.tag,
-        remote=pf.remote,
-        ref=pf.ref,
+        kscope=ctx.kerneloscope,
+        repo_path=ctx.workdir,
+        tree=ctx.tree,
+        tag=ctx.tag,
+        remote=ctx.remote,
+        ref=ctx.ref,
         include=include,
         exclude=exclude,
-        excluded=load_excluded(pf.tree),
+        excluded=load_excluded(ctx.tree),
         with_series=series,
     ).collect()
-    if pf.cves:
+    if ctx.cves:
         for c in cands:
-            c.cves = pf.cves.lookup(c.sha)
+            c.cves = ctx.cves.lookup(c.sha)
     return cands
 
 
-def _print_plan(cands: list[Candidate], what: str, pf: checks.Preflight) -> None:
-    click.echo(f"{what} on {pf.tree}: up to {pf.tag}, plus mainline fixes in {pf.remote}/{pf.ref}")
-    for status in (APPLY, REVIEW, SKIP):
+def _print_plan(cands: list[Candidate], what: str, ctx: checks.Context) -> None:
+    click.echo(
+        f"{what} on {ctx.tree}: up to {ctx.tag}, plus mainline fixes in {ctx.remote}/{ctx.ref}"
+    )
+    for status in Status:
         group = [c for c in cands if c.status == status]
         cves = sum(1 for c in group if c.cves)
-        count = f"{len(group)}, {cves} fixing CVEs" if pf.cves else f"{len(group)}"
+        count = f"{len(group)}, {cves} fixing CVEs" if ctx.cves else f"{len(group)}"
         click.secho(f"\n{status} ({count})", bold=True)
         for c in group:
             notes = [*c.cves]
@@ -201,14 +200,14 @@ def plan(
         need_owners=bool(labels),
         apply=False,
     )
-    checks.preflight(pf)
-    cands = _collect(pf, labels, paths, series)
+    ctx = checks.preflight(pf)
+    cands = _collect(ctx, labels, paths, series)
     if ids:
         for c in cands:
-            if c.status == APPLY:
+            if c.status == Status.APPLY:
                 click.echo(c.sha)
         return
-    _print_plan(cands, " ".join(labels + paths), pf)
+    _print_plan(cands, " ".join(labels + paths), ctx)
 
 
 @cli.command()
@@ -242,20 +241,20 @@ def sync(
         owners=owners,
         need_owners=bool(labels),
     )
-    checks.preflight(pf)
-    cands = _collect(pf, labels, paths, series)
-    shas = [c.sha for c in cands if c.status == APPLY]
-    review = sum(1 for c in cands if c.status == REVIEW)
+    ctx = checks.preflight(pf)
+    cands = _collect(ctx, labels, paths, series)
+    shas = [c.sha for c in cands if c.status == Status.APPLY]
+    review = sum(1 for c in cands if c.status == Status.REVIEW)
     if not shas:
         raise click.ClickException("nothing to apply, see subsync plan")
-    cves = sum(1 for c in cands if c.status == APPLY and c.cves)
+    cves = sum(1 for c in cands if c.status == Status.APPLY and c.cves)
     click.echo(
-        f"{' '.join(labels + paths)} on {pf.tree}: {len(shas)} commits to apply "
-        f"({cves} fixing CVEs) on branch {pf.branch}, under {jira}"
+        f"{' '.join(labels + paths)} on {ctx.tree}: {len(shas)} commits to apply "
+        f"({cves} fixing CVEs) on branch {ctx.branch}, under {jira}"
     )
     if not yes:
         click.confirm("Apply?", abort=True)
-    backport(shas, pf.remote, pf.ref, checks.jira_url(jira))
+    backport(shas, ctx.remote, ctx.ref, checks.jira_url(jira))
     click.echo(f"Applied {len(shas)} commits.")
     if review:
         click.echo(f"{review} commits are left for review, see subsync plan.")

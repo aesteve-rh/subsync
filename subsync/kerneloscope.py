@@ -8,13 +8,30 @@ import re
 import urllib.error
 import urllib.request
 from functools import cached_property
-from typing import Any
+from typing import Any, TypedDict
 
 SERVER = "https://kerneloscope.engineering.redhat.com/rpc"
 TIMEOUT = 60  # seconds per request; a half open VPN otherwise hangs forever
 
-Row = dict[str, Any]  # one commit (or tree) record from the server
 Trees = dict[str, dict[str, str]]  # tree name -> {"url", "type", "origin"?}
+
+
+class _RowBase(TypedDict):
+    commit: str  # full sha
+    subject: str
+    trees: list[str]  # trees the commit is in, "linux" for mainline
+
+
+class Row(_RowBase, total=False):
+    """One commit record. Which optional fields are set depends on the method."""
+
+    merge: bool
+    is_partial: bool  # commit_list: partially backported already
+    is_reverted: bool  # commit_list: reverted upstream
+    added: bool  # get_missing_series: not in the tree yet
+    included: bool  # get_missing_series: already selected
+    kind: str  # get_missing_fixes: "f" fix, "r" revert, "" mention, ...
+    fixes: list[str]  # get_missing_fixes: 12 char shas of the commits fixing this one
 
 
 class KerneloscopeError(Exception):
@@ -45,6 +62,11 @@ class Kerneloscope:
         if "result" not in result:
             raise KerneloscopeError("unknown kerneloscope server response")
         return result["result"]
+
+    def rows(self, name: str, **kwargs: Any) -> list[Row]:
+        """Call a method that returns all its commit records in one response."""
+        rows: list[Row] = self.call(name, **kwargs)
+        return rows
 
     def call_list(self, name: str, next_field: str = "commit", **kwargs: Any) -> list[Row]:
         """Call a paginated method and return all pages."""

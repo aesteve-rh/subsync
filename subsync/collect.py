@@ -9,25 +9,32 @@ import re
 import subprocess
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
-from typing import Literal
 
 import pygit2
 
 from .kerneloscope import Kerneloscope, Row
 
-Status = Literal["apply", "review", "skip"]
-APPLY: Status = "apply"
-REVIEW: Status = "review"
-SKIP: Status = "skip"
+
+class Status(str, Enum):
+    """What happens to a candidate. A str, so it prints as its value."""
+
+    APPLY = "apply"
+    REVIEW = "review"
+    SKIP = "skip"
+
+    def __str__(self) -> str:  # str(Status.APPLY) is "apply", on every Python version
+        return self.value
+
 
 FIXES_RE = re.compile(r"^Fixes:", re.MULTILINE)
 
 # get_missing_fixes kind -> (source, status, reason); other kinds are ignored
 FIX_KINDS: dict[str, tuple[str, Status, str]] = {
-    "f": ("fix", APPLY, ""),
-    "r": ("revert", APPLY, ""),
-    "": ("mention", REVIEW, "mentions a candidate"),
+    "f": ("fix", Status.APPLY, ""),
+    "r": ("revert", Status.APPLY, ""),
+    "": ("mention", Status.REVIEW, "mentions a candidate"),
 }
 
 
@@ -37,7 +44,7 @@ class Candidate:
     subject: str
     source: str  # path, postfix, posttag, series, fix, revert, mention
     trees: list[str]
-    status: Status = APPLY
+    status: Status = Status.APPLY
     reason: str = ""
     fixed_by: list[str] = field(default_factory=list)  # 12 char shas fixing this commit
     fixes: list[str] = field(default_factory=list)  # candidate shas this commit fixes
@@ -123,14 +130,14 @@ class Collector:
         return any(sha.startswith(e) for e in self.excluded)
 
     def _add(
-        self, row: Row, source: str, status: Status = APPLY, reason: str = ""
+        self, row: Row, source: str, status: Status = Status.APPLY, reason: str = ""
     ) -> Candidate | None:
         sha = row["commit"]
         if row.get("merge") or sha in self.cands:
             return None
         cand = Candidate(sha, row["subject"], source, row["trees"], status, reason)
         if self._is_excluded(sha):
-            cand.status, cand.reason = SKIP, "excluded (subsys-commits.excludes)"
+            cand.status, cand.reason = Status.SKIP, "excluded (subsys-commits.excludes)"
         self.cands[sha] = cand
         return cand
 
@@ -158,15 +165,15 @@ class Collector:
         while changed:  # fixes of fixes: propagate until stable
             changed = False
             for cand in self.cands.values():
-                if cand.source not in ("fix", "revert") or cand.status != APPLY:
+                if cand.source not in ("fix", "revert") or cand.status != Status.APPLY:
                     continue
                 fixed = [self.cands[t] for t in targets.get(cand.short, ()) if t in self.cands]
-                if fixed and not any(f.status == APPLY for f in fixed):
-                    cand.status, cand.reason = REVIEW, "fixes a commit under review"
+                if fixed and not any(f.status == Status.APPLY for f in fixed):
+                    cand.status, cand.reason = Status.REVIEW, "fixes a commit under review"
                     changed = True
 
     def _selected(self) -> list[str]:
-        return [c.sha for c in self.cands.values() if c.status != SKIP]
+        return [c.sha for c in self.cands.values() if c.status != Status.SKIP]
 
     def _topo_order(self) -> dict[str, int]:
         """Position of each local upstream commit since the tree base, oldest first."""
@@ -179,9 +186,9 @@ class Collector:
         for row in self._path_commits(top=self.tag):
             cand = self._add(row, "path")
             if cand and row.get("is_partial"):
-                cand.status, cand.reason = REVIEW, "partially backported already"
+                cand.status, cand.reason = Status.REVIEW, "partially backported already"
             elif cand and row.get("is_reverted"):
-                cand.status, cand.reason = REVIEW, "reverted upstream"
+                cand.status, cand.reason = Status.REVIEW, "reverted upstream"
 
     def _add_post_tag(self) -> None:
         """Commits on the paths after the tag: mainline fixes apply, the rest is reviewed."""
@@ -193,11 +200,11 @@ class Collector:
             if isinstance(obj, pygit2.Commit) and FIXES_RE.search(obj.message):
                 self._add(row, "postfix")
             else:
-                self._add(row, "posttag", REVIEW, "after the tag, no Fixes: tag")
+                self._add(row, "posttag", Status.REVIEW, "after the tag, no Fixes: tag")
 
     def _add_series(self) -> None:
         """Other commits of upstream series that are already selected in part."""
-        for row in self.k.call(
+        for row in self.k.rows(
             "get_missing_series",
             tree=self.tree,
             commits=self._selected(),
@@ -207,11 +214,11 @@ class Collector:
                 if self.with_series:
                     self._add(row, "series")
                 else:
-                    self._add(row, "series", REVIEW, "series sibling")
+                    self._add(row, "series", Status.REVIEW, "series sibling")
 
     def _add_fixes(self) -> None:
         """Missing fixes, reverts and mentions of anything selected."""
-        for row in self.k.call(
+        for row in self.k.rows(
             "get_missing_fixes",
             tree=self.tree,
             commits=self._selected(),
@@ -227,12 +234,15 @@ class Collector:
     def _skip_unfetchable(self, order: dict[str, int]) -> None:
         """Anything git-backport cannot fetch from the upstream ref is skipped."""
         for cand in self.cands.values():
-            if cand.status == SKIP:
+            if cand.status == Status.SKIP:
                 continue
             if "linux" not in cand.trees:
-                cand.status, cand.reason = SKIP, f"not in mainline yet ({', '.join(cand.trees)})"
+                cand.status, cand.reason = (
+                    Status.SKIP,
+                    f"not in mainline yet ({', '.join(cand.trees)})",
+                )
             elif cand.sha not in order:
-                cand.status, cand.reason = SKIP, f"not in local {self.upstream}, fetch it"
+                cand.status, cand.reason = Status.SKIP, f"not in local {self.upstream}, fetch it"
 
     def collect(self) -> list[Candidate]:
         order = self._topo_order()

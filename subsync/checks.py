@@ -5,7 +5,9 @@ import re
 import shutil
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 import click
 import pygit2
@@ -16,12 +18,36 @@ from .cve import VULNS_URL, Vulns, VulnsError
 from .kerneloscope import Kerneloscope, KerneloscopeError, infer_tree
 from .owners import Owners, OwnersError
 
-Check = tuple[str, Callable[[], str]]  # (name, fn returning a detail string)
-Result = tuple[str, bool, str]  # (name, ok, detail or error)
+
+class Check(NamedTuple):
+    name: str
+    fn: Callable[[], str]  # returns a detail string or raises CheckError
+
+
+class Result(NamedTuple):
+    name: str
+    ok: bool
+    detail: str  # the detail string, or the error
 
 
 class CheckError(Exception):
     """A failed check."""
+
+
+@dataclass(frozen=True)
+class Context:
+    """What a successful preflight resolved, for the commands to work with."""
+
+    repo: pygit2.Repository
+    workdir: str
+    branch: str
+    remote: str
+    ref: str
+    tag: str
+    tree: str  # kerneloscope tree name
+    kerneloscope: Kerneloscope
+    owners: Owners | None  # loaded only when labels are given
+    cves: Vulns | None  # loaded only when a vulns repo is given
 
 
 def jira_url(ticket: str) -> str:
@@ -58,37 +84,56 @@ class Preflight:
         self.kerneloscope = Kerneloscope()
 
     def checks(self) -> list[Check]:
-        checks: list[Check] = [("git", lambda: self._binary("git"))]
+        checks = [Check("git", lambda: self._binary("git"))]
         if self.apply:
-            checks.append(("git-backport", lambda: self._binary("git-backport")))
-        checks.append(("repository", self.check_repo))
+            checks.append(Check("git-backport", lambda: self._binary("git-backport")))
+        checks.append(Check("repository", self.check_repo))
         if self.apply:
-            checks.append(("git identity", self.check_identity))
-            checks.append(("clean worktree", self.check_clean))
-            checks.append(("no backport in progress", self.check_not_pending))
-        checks.append((f"remote {self.remote}", self.check_remote))
-        checks.append((f"{self.remote}/{self.ref}", self.check_ref))
+            checks.append(Check("git identity", self.check_identity))
+            checks.append(Check("clean worktree", self.check_clean))
+            checks.append(Check("no backport in progress", self.check_not_pending))
+        checks.append(Check(f"remote {self.remote}", self.check_remote))
+        checks.append(Check(f"{self.remote}/{self.ref}", self.check_ref))
         if self.apply:
-            checks.append((f"local branch {self.ref}", self.check_local_ref))
+            checks.append(Check(f"local branch {self.ref}", self.check_local_ref))
         if self.tag:
-            checks.append((f"tag {self.tag}", self.check_tag))
-        checks.append(("kerneloscope tree", self.check_tree))
+            checks.append(Check(f"tag {self.tag}", self.check_tag))
+        checks.append(Check("kerneloscope tree", self.check_tree))
         if self.need_owners:
-            checks.append(("owners.yaml", self.check_owners))
+            checks.append(Check("owners.yaml", self.check_owners))
         if self.apply or self.vulns:  # optional for plan
-            checks.append(("vulns repo", self.check_vulns))
+            checks.append(Check("vulns repo", self.check_vulns))
         if self.jira:
-            checks.append(("jira ticket", self.check_jira))
+            checks.append(Check("jira ticket", self.check_jira))
         return checks
 
     def run(self) -> list[Result]:
-        results: list[Result] = []
-        for name, fn in self.checks():
+        results = []
+        for check in self.checks():
             try:
-                results.append((name, True, fn()))
+                results.append(Result(check.name, True, check.fn()))
             except CheckError as e:
-                results.append((name, False, str(e)))
+                results.append(Result(check.name, False, str(e)))
         return results
+
+    def context(self) -> Context:
+        """The resolved state. Only valid once run() reported no failure."""
+        if self.repo is None or not self.repo.workdir or not self.branch or not self.tree:
+            raise RuntimeError("context() before a successful preflight")
+        if not self.tag:
+            raise RuntimeError("context() needs a tag")
+        return Context(
+            repo=self.repo,
+            workdir=self.repo.workdir,
+            branch=self.branch,
+            remote=self.remote,
+            ref=self.ref,
+            tag=self.tag,
+            tree=self.tree,
+            kerneloscope=self.kerneloscope,
+            owners=self.owners,
+            cves=self.cves,
+        )
 
     # individual checks: return a detail string or raise CheckError
 
@@ -233,18 +278,22 @@ class Preflight:
         return jira_url(self.jira)
 
 
-def preflight(pf: Preflight) -> None:
-    """Raise click.ClickException listing every failed check."""
-    failed = [(n, d) for n, ok, d in pf.run() if not ok]
+def preflight(pf: Preflight) -> Context:
+    """Run every check and return the resolved context.
+
+    Raises click.ClickException listing every failed check.
+    """
+    failed = [r for r in pf.run() if not r.ok]
     if failed:
-        msg = "\n".join(f"  {n}: {d}" for n, d in failed)
+        msg = "\n".join(f"  {r.name}: {r.detail}" for r in failed)
         raise click.ClickException(f"preflight failed:\n{msg}")
+    return pf.context()
 
 
 def doctor(pf: Preflight) -> bool:
     """Print check results; return True if any failed."""
     results = pf.run()
-    for name, ok, detail in results:
-        mark = click.style("✓", fg="green") if ok else click.style("✗", fg="red")
-        click.echo(f"{mark} {name}: {detail}")
-    return any(not ok for _, ok, _ in results)
+    for r in results:
+        mark = click.style("✓", fg="green") if r.ok else click.style("✗", fg="red")
+        click.echo(f"{mark} {r.name}: {r.detail}")
+    return any(not r.ok for r in results)
