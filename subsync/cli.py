@@ -6,12 +6,14 @@ from collections.abc import Callable
 from typing import Any, TypeVar
 
 import click
+import pygit2
 
 from . import __version__, checks, config
 from .backport import BackportError, backport
 from .collect import Candidate, Collector, Status, load_excluded
 from .kerneloscope import KerneloscopeError
 from .owners import OwnersError, paths_to_regex
+from .rewrite import Report, RewriteError, add_cve_lines
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -84,7 +86,7 @@ class _Group(click.Group):
     def invoke(self, ctx: click.Context) -> Any:
         try:
             return super().invoke(ctx)
-        except (BackportError, OwnersError, KerneloscopeError) as e:
+        except (BackportError, OwnersError, KerneloscopeError, RewriteError) as e:
             raise click.ClickException(str(e)) from e
         except subprocess.CalledProcessError as e:
             stderr = e.stderr.strip() if isinstance(e.stderr, str) else ""
@@ -139,6 +141,18 @@ def _print_plan(cands: list[Candidate], what: str, ctx: checks.Context) -> None:
                 notes.append(c.reason)
             note = f"  [{'; '.join(notes)}]" if notes else ""
             click.echo(f"  {c.short} {c.source:8} {c.subject}{note}")
+
+
+def _print_report(report: Report) -> None:
+    if report.tagged:
+        click.echo(f"Added CVE lines to {len(report.tagged)} commits:")
+        for sha, cves in report.tagged.items():
+            click.echo(f"  {sha[:12]} {', '.join(cves)}")
+    else:
+        click.echo("No CVE lines to add.")
+    if report.unknown:
+        shown = " ".join(report.unknown[:10]) + (" ..." if len(report.unknown) > 10 else "")
+        click.echo(f"{len(report.unknown)} commits quote no upstream commit, left alone: {shown}")
 
 
 def _require_selection(tag: str | None, labels: tuple[str, ...], paths: tuple[str, ...]) -> None:
@@ -254,7 +268,38 @@ def sync(
     )
     if not yes:
         click.confirm("Apply?", abort=True)
+    base = ctx.repo.head.peel(pygit2.Commit).id
     backport(shas, ctx.remote, ctx.ref, checks.jira_url(jira))
     click.echo(f"Applied {len(shas)} commits.")
+    if ctx.cves:  # sync requires a vulns repo, so always set here
+        _print_report(add_cve_lines(ctx.repo, ctx.branch, base, ctx.cves))
     if review:
         click.echo(f"{review} commits are left for review, see subsync plan.")
+
+
+@cli.command()
+@_vulns
+@click.argument("base", required=False)
+def cve(vulns: str | None, base: str | None) -> None:
+    """Add CVE lines to the backports in BASE..HEAD.
+
+    BASE defaults to where the current branch forked from the branch it
+    tracks. Run it after finishing a sync that stopped on a conflict;
+    commits that already carry their CVE lines are left as they are.
+    """
+    ctx = checks.local_preflight(checks.Preflight(vulns=vulns))
+    head = ctx.repo.head.peel(pygit2.Commit).id
+    if base is None:
+        upstream = ctx.repo.branches.local[ctx.branch].upstream
+        if upstream is None:  # pygit2 has no exception for this, only None
+            raise click.ClickException(f"branch {ctx.branch} tracks nothing, pass BASE")
+        fork = ctx.repo.merge_base(head, upstream.peel(pygit2.Commit).id)
+        if fork is None:
+            raise click.ClickException(f"{ctx.branch} and {upstream.branch_name} share no history")
+        base_id = fork
+    else:
+        try:
+            base_id = ctx.repo.revparse_single(base).peel(pygit2.Commit).id
+        except (KeyError, ValueError) as e:
+            raise click.ClickException(f"unknown revision {base}") from e
+    _print_report(add_cve_lines(ctx.repo, ctx.branch, base_id, ctx.cves))

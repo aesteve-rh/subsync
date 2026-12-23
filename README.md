@@ -14,7 +14,7 @@ release. It builds the list of upstream commits needed:
 4. The CVE IDs fixed by each commit, from the kernel vulns repo
 
 and applies it to the current branch with git-backport, under a Jira
-ticket.
+ticket, adding a `CVE:` line to each backport that fixes a CVE.
 
 The collection logic is ported from
 [subsys-commits.py](https://gitlab.com/redhat/centos-stream/src/kernel/utils/tools/-/blob/main/docs/subsys-commits.md)
@@ -27,7 +27,7 @@ by Jiri Benc.
 | kerneloscope server | [kerneloscope](https://gitlab.cee.redhat.com/kernel-review/kerneloscope) | Queried over its JSON RPC API, so the CLI is not needed. Internal, VPN required. |
 | owners.yaml | [kernel documentation repo](https://gitlab.com/redhat/centos-stream/src/kernel/documentation) | Maps subsystem labels to paths. Downloaded on each run, or point `--owners` / `SUBSYNC_OWNERS` at `info/owners.yaml` in a local clone. |
 | [vulns](https://git.kernel.org/pub/scm/linux/security/vulns.git) | `git clone` | Kernel CNA data: maps each CVE to its upstream fix commits. Point subsync at it with `--vulns` or `SUBSYNC_VULNS`. |
-| [git-backport](https://github.com/mripard/git-backport) | `cargo install --path .` in a clone | Applies the commits for `sync`, with `git am -3`, adding the `JIRA:` and `Upstream Status:` headers. Needs `user.name` and `user.email` set in git. |
+| [git-backport](https://github.com/mripard/git-backport) | `cargo install --path .` in a clone | Applies the commits for `sync`, with `git am -3`, adding the `JIRA:` and `Upstream Status:` headers. Needs `user.name` and `user.email` set in git. The kernel tools repo has an unrelated script also called `git-backport`, with other options; this one must come first in `PATH`, which the preflight checks. |
 | git | distro | |
 | Python ≥ 3.10 with [click](https://click.palletsprojects.com/), [pygit2](https://www.pygit2.org/), [PyYAML](https://pyyaml.org/) | see [Install](#install) | |
 
@@ -79,6 +79,9 @@ subsync plan --tag v7.3 can --ids
 
 # apply the plan to the current branch under a Jira ticket
 subsync sync --tag v7.3 can -j RHEL-317768
+
+# add CVE lines to backports already on the branch
+subsync cve
 ```
 
 | Option | Default | Meaning |
@@ -90,7 +93,7 @@ subsync sync --tag v7.3 can -j RHEL-317768
 | `--tree` | inferred | kerneloscope tree name. See [Tree inference](#tree-inference). |
 | `--series` | off | Apply whole upstream series instead of listing siblings for review. |
 | `--owners` | download | Local owners.yaml. |
-| `--vulns` | `$SUBSYNC_VULNS` | Local clone of the vulns repo. Adds CVE IDs to the plan. Required by `sync`. |
+| `--vulns` | `$SUBSYNC_VULNS` | Local clone of the vulns repo. Adds CVE IDs to the plan. Required by `sync` and `cve`. |
 | `-j`, `--jira` | | `sync`: Jira ticket ID, rendered as `https://redhat.atlassian.net/browse/<ID>`. |
 | `-y`, `--yes` | off | `sync`: apply without asking for confirmation. |
 
@@ -130,8 +133,10 @@ there.
 
 `subsync sync` builds the same plan, shows how many commits it will apply,
 asks for confirmation, and hands the **apply** group to git-backport in
-one batch, in plan order. Commits under review are not applied; check them
-with `subsync plan` and apply the ones you want with git-backport directly.
+one batch, in plan order. Once they are applied, it adds the `CVE:` lines
+(see [CVE lines](#cve-lines)). Commits under review are not applied; check
+them with `subsync plan` and apply the ones you want with git-backport
+directly.
 
 git-backport takes the commits from the local branch named like `--ref`
 (`master` by default), so that branch must contain `<remote>/<ref>`.
@@ -158,13 +163,43 @@ git-backport pending list
 git am --abort && git-backport pending abort
 ```
 
-## CVE lookup
+git-backport finishes the batch on its own, so add the CVE lines once it
+is done:
+
+```bash
+subsync cve
+```
+
+## CVE lines
 
 subsync indexes `cve/published/<year>/CVE-*.sha1` in the vulns repo,
 mapping each upstream fix commit to its CVE IDs. A CVE can have several
 fix commits, and a commit can fix several CVEs, so a commit may show more
 than one ID. Keep the clone current with `git pull`; `doctor` reports its
 age.
+
+Each backport quotes its upstream commit (`commit <sha>`), so subsync
+knows which CVEs it fixes and adds one line for each, right after the last
+`JIRA:`, `Bugzilla:` or `CVE:` line of the header:
+
+```
+can: isotp: check the frame type, not just the length
+
+JIRA: https://redhat.atlassian.net/browse/RHEL-317768
+CVE: CVE-2026-143424
+Upstream Status: https://github.com/torvalds/linux.git master
+```
+
+`subsync cve [BASE]` does this for the commits in `BASE..HEAD`. BASE
+defaults to where the current branch forked from the branch it tracks.
+Only the messages change: trees, authors and committers stay, so the
+worktree is not touched. The lines go where both tools named git-backport
+write their own, so `subsync cve` also works on backports made with the
+kernel tools repo script. CVE lines already present, written by hand or by
+either tool, are kept and not repeated, and commits that need no change
+keep their sha, so running it again changes nothing. Commits that quote no
+upstream commit are listed and left alone. The previous branch tip stays
+in the reflog (`git reflog <branch>`).
 
 ## Tree inference
 
@@ -196,6 +231,9 @@ need `--tree`.
 * no git-backport queue or `git am` in progress
 * the local `<ref>` branch contains `<remote>/<ref>`
 * the Jira ticket ID is well formed (`sync` only)
+
+`cve` works on the local branch only, so it checks just the repository, that
+no git-backport queue or `git am` is in progress, and the vulns repo.
 
 ## Development
 

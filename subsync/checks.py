@@ -13,7 +13,7 @@ import click
 import pygit2
 
 from . import config
-from .backport import pending
+from .backport import BackportError, identify, pending
 from .cve import VULNS_URL, Vulns, VulnsError
 from .kerneloscope import Kerneloscope, KerneloscopeError, infer_tree
 from .owners import Owners, OwnersError
@@ -48,6 +48,15 @@ class Context:
     kerneloscope: Kerneloscope
     owners: Owners | None  # loaded only when labels are given
     cves: Vulns | None  # loaded only when a vulns repo is given
+
+
+@dataclass(frozen=True)
+class LocalContext:
+    """What the repository only checks resolved: no upstream, no kerneloscope."""
+
+    repo: pygit2.Repository
+    branch: str
+    cves: Vulns
 
 
 def jira_url(ticket: str) -> str:
@@ -86,7 +95,7 @@ class Preflight:
     def checks(self) -> list[Check]:
         checks = [Check("git", lambda: self._binary("git"))]
         if self.apply:
-            checks.append(Check("git-backport", lambda: self._binary("git-backport")))
+            checks.append(Check("git-backport", self.check_git_backport))
         checks.append(Check("repository", self.check_repo))
         if self.apply:
             checks.append(Check("git identity", self.check_identity))
@@ -107,9 +116,17 @@ class Preflight:
             checks.append(Check("jira ticket", self.check_jira))
         return checks
 
-    def run(self) -> list[Result]:
+    def local_checks(self) -> list[Check]:
+        """For working on commits already on the branch."""
+        return [
+            Check("repository", self.check_repo),
+            Check("no backport in progress", self.check_not_pending),
+            Check("vulns repo", self.check_vulns),
+        ]
+
+    def run(self, checks: list[Check] | None = None) -> list[Result]:
         results = []
-        for check in self.checks():
+        for check in self.checks() if checks is None else checks:
             try:
                 results.append(Result(check.name, True, check.fn()))
             except CheckError as e:
@@ -143,6 +160,19 @@ class Preflight:
         if not path:
             raise CheckError(f"{name} not found in PATH")
         return path
+
+    def check_git_backport(self) -> str:
+        """mripard's git-backport, with the interface subsync drives.
+
+        The kernel tools repo script of the same name takes other arguments
+        and, given ours, writes diffs to /tmp and exits 0 without applying
+        anything, so the name alone proves nothing.
+        """
+        path = self._binary("git-backport")
+        try:
+            return f"{identify(path)}, {path}"
+        except BackportError as e:
+            raise CheckError(str(e)) from e
 
     def _repo(self) -> pygit2.Repository:
         if self.repo is None:
@@ -278,16 +308,26 @@ class Preflight:
         return jira_url(self.jira)
 
 
-def preflight(pf: Preflight) -> Context:
-    """Run every check and return the resolved context.
-
-    Raises click.ClickException listing every failed check.
-    """
-    failed = [r for r in pf.run() if not r.ok]
+def _raise_failed(results: list[Result]) -> None:
+    """Raise click.ClickException listing every failed check."""
+    failed = [r for r in results if not r.ok]
     if failed:
         msg = "\n".join(f"  {r.name}: {r.detail}" for r in failed)
         raise click.ClickException(f"preflight failed:\n{msg}")
+
+
+def preflight(pf: Preflight) -> Context:
+    """Run every check and return the resolved context."""
+    _raise_failed(pf.run())
     return pf.context()
+
+
+def local_preflight(pf: Preflight) -> LocalContext:
+    """Run the repository only checks and return what they resolved."""
+    _raise_failed(pf.run(pf.local_checks()))
+    if pf.repo is None or not pf.branch or pf.cves is None:
+        raise RuntimeError("local checks passed without resolving the repository")
+    return LocalContext(repo=pf.repo, branch=pf.branch, cves=pf.cves)
 
 
 def doctor(pf: Preflight) -> bool:

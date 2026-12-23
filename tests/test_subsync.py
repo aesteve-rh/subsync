@@ -5,12 +5,15 @@ import os
 import subprocess
 import tempfile
 
+import pygit2
+
 from subsync import checks
-from subsync.backport import command, pending
+from subsync.backport import OPTIONS, BackportError, command, identify, pending
 from subsync.collect import load_excluded
 from subsync.cve import Vulns, VulnsError
 from subsync.kerneloscope import infer_tree, repo_major
 from subsync.owners import glob_to_regex, paths_to_regex
+from subsync.rewrite import add_cve_lines, upstream_sha, with_cves
 
 MIRRORS = "https://gitlab.cee.redhat.com/kmaint/mirrors"
 TREES = {
@@ -97,8 +100,71 @@ def test_vulns() -> None:
 def test_backport_command() -> None:
     assert command(["a" * 40, "b" * 40], "upstream", "master", "https://x/RHEL-1") == [
         "git-backport", "commit", "--remote", "upstream", "--ref", "master",
-        "-j", "https://x/RHEL-1", "a" * 40, "b" * 40,
+        "--jira", "https://x/RHEL-1", "a" * 40, "b" * 40,
     ]  # fmt: skip
+    # every option command() passes is one identify() checks for
+    assert all(o in command(["a" * 40], "r", "m", "j") for o in OPTIONS)
+
+
+COMMIT_HELP = """Backport a commit by hash
+
+Usage: git-backport commit [OPTIONS] --jira <JIRA> <HASHES>...
+
+Options:
+      --remote <REMOTE>  Git remote name or URL to a git repository [default: origin]
+      --ref <REF_NAME>   Git reference name to backport from [default: main]
+  -j, --jira <JIRA>
+"""
+PENDING_HELP = """Usage: git-backport pending <COMMAND>
+
+Commands:
+  abort   Abort pending patches
+  list    List pending patches
+  resume  Resume pending patches
+"""
+
+
+def _fake_tool(d: str, name: str, script: str) -> str:
+    path = os.path.join(d, name)
+    with open(path, "w") as f:
+        f.write(f"#!/bin/sh\n{script}\n")
+    os.chmod(path, 0o755)
+    return path
+
+
+def test_identify() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        good = _fake_tool(
+            d,
+            "good",
+            f'case "$*" in\n"commit --help") cat <<"E"\n{COMMIT_HELP}E\n;;\n'
+            f'"pending --help") cat <<"E"\n{PENDING_HELP}E\n;;\n'
+            '"--version") echo "git-backport 0.2.0";;\nesac',
+        )
+        assert identify(good) == "git-backport 0.2.0"
+
+        # an older or different build without --ref
+        old = _fake_tool(d, "old", f'cat <<"E"\n{COMMIT_HELP.replace("--ref", "--rev")}E')
+        try:
+            identify(old)
+            raise AssertionError("expected BackportError")
+        except BackportError as e:
+            assert "lacks --ref" in str(e)
+
+        # like the tools repo script: usage for any --help, anything else acts on commits
+        acted = os.path.join(d, "acted")
+        script = _fake_tool(
+            d,
+            "script",
+            f'case "$*" in *--help) echo "This script takes a text file list";;\n'
+            f'*) echo "$*" >> {acted};;\nesac',
+        )
+        try:
+            identify(script)
+            raise AssertionError("expected BackportError")
+        except BackportError as e:
+            assert "no commit subcommand" in str(e)
+        assert not os.path.exists(acted)  # never called with anything but --help
 
 
 def _git(cwd: str, *args: str) -> str:
@@ -160,6 +226,89 @@ def test_local_ref_and_pending() -> None:
         os.makedirs(state)
         open(os.path.join(state, "state.json"), "w").close()
         assert "pending resume" in (pending(pf.repo) or "")
+
+
+def _backport_message(title: str, sha: str, cves: tuple[str, ...] = ()) -> str:
+    """A commit message the way git-backport writes it."""
+    cve_lines = "".join(f"CVE: {c}\n" for c in cves)
+    return (
+        f"{title}\n\nJIRA: https://x/RHEL-1\n{cve_lines}"
+        f"Upstream Status: https://github.com/torvalds/linux.git master\n\n"
+        f"commit {sha}\nAuthor: a <a@a>\n\n    {title}\n\n"
+        f"    Upstream Status: quoted text, not a header\n"
+    )
+
+
+def test_with_cves() -> None:
+    a = "a" * 40
+    msg = _backport_message("can: fix", a)
+    assert upstream_sha(msg) == a
+    tagged = with_cves(msg, ["CVE-2024-1", "CVE-2024-2"])
+    # same lines and place as git-backport --cve
+    assert tagged == _backport_message("can: fix", a, ("CVE-2024-1", "CVE-2024-2"))
+    assert with_cves(tagged, ["CVE-2024-1", "CVE-2024-2"]) == tagged  # idempotent
+    # a CVE line git-backport already wrote is kept, only the missing one is added
+    partial = _backport_message("can: fix", a, ("CVE-2024-1",))
+    assert with_cves(partial, ["CVE-2024-1", "CVE-2024-2"]) == tagged
+    # not a backport
+    assert with_cves("plain\n\nbody\n", ["CVE-2024-1"]) == "plain\n\nbody\n"
+    assert upstream_sha("plain\n") is None
+
+
+def _script_message(title: str, sha: str, cves: tuple[str, ...] = (), status: bool = True) -> str:
+    """A commit message the way the kernel tools repo git-backport script writes it."""
+    cve_lines = "".join(f"CVE: {c}\n" for c in cves)
+    status_block = "Upstream Status: https://github.com/torvalds/linux.git\n\n" if status else ""
+    return (
+        f"{title}\n\nJIRA: https://x/RHEL-1\n{cve_lines}\n{status_block}"
+        f"commit {sha}\nAuthor: a <a@a>\n\n    {title}\n"
+    )
+
+
+def test_with_cves_tools_script() -> None:
+    a = "a" * 40
+    for status in (True, False):  # Upstream Status: only with -t or -T
+        msg = _script_message("can: fix", a, status=status)
+        tagged = with_cves(msg, ["CVE-2024-1"])
+        # same place as the script's own -c option
+        assert tagged == _script_message("can: fix", a, ("CVE-2024-1",), status)
+        assert with_cves(tagged, ["CVE-2024-1"]) == tagged
+
+
+def test_add_cve_lines() -> None:
+    a, b = "a" * 40, "b" * 40
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as v:
+        year = os.path.join(v, "cve", "published", "2024")
+        os.makedirs(year)
+        with open(os.path.join(year, "CVE-2024-9999.sha1"), "w") as f:
+            f.write(f"{b}\n")
+        vulns = Vulns(v)
+
+        _git(d, "init", "-q", "-b", "work")
+        _git(d, "commit", "-q", "--allow-empty", "-m", "base")
+        base = _git(d, "rev-parse", "HEAD")
+        _git(d, "commit", "-q", "--allow-empty", "-m", _backport_message("no cve", a))
+        untouched = _git(d, "rev-parse", "HEAD")
+        _git(d, "commit", "-q", "--allow-empty", "-m", _backport_message("has cve", b))
+        _git(d, "commit", "-q", "--allow-empty", "-m", "redhat: not a backport")
+        head = _git(d, "rev-parse", "HEAD")
+
+        repo = pygit2.Repository(d)
+        report = add_cve_lines(repo, "work", pygit2.Oid(hex=base), vulns)
+        assert report.tagged == {b: ["CVE-2024-9999"]}
+        assert len(report.unknown) == 1
+        new_head = _git(d, "rev-parse", "HEAD")
+        assert new_head != head
+        assert "CVE: CVE-2024-9999\nUpstream Status:" in _git(
+            d, "log", "-1", "--format=%B", "HEAD~1"
+        )
+        assert _git(d, "rev-parse", "HEAD~2") == untouched  # before the change, same sha
+        assert _git(d, "rev-parse", "HEAD^{tree}") == _git(d, "rev-parse", f"{head}^{{tree}}")
+
+        # again: nothing to do, nothing moves
+        report = add_cve_lines(repo, "work", pygit2.Oid(hex=base), vulns)
+        assert report.tagged == {}
+        assert _git(d, "rev-parse", "HEAD") == new_head
 
 
 def test_jira_url() -> None:

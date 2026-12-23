@@ -1,18 +1,68 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Apply commits with git-backport."""
 
+import re
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
 import pygit2
 
+URL = "https://github.com/mripard/git-backport"
+
 # git-backport keeps its queue here, inside the git dir
 STATE_FILE = Path("git-backport") / "state.json"
+
+# The interface subsync relies on, checked by identify()
+USAGE_RE = re.compile(r"^Usage: \S*git-backport commit ", re.MULTILINE)
+OPTIONS = ("--remote", "--ref", "--jira")  # what command() passes
+PENDING = ("resume", "list", "abort")  # what BackportError tells the user to run
 
 
 class BackportError(Exception):
     pass
+
+
+def _help(path: str, *args: str) -> str:
+    """The --help output of PATH ARGS, empty if it fails.
+
+    Only ever --help: the kernel tools repo script of the same name reads
+    other words as commit ids, but stops at --help before doing anything.
+    """
+    try:
+        result = subprocess.run(
+            [path, *args, "--help"], capture_output=True, text=True, timeout=10, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise BackportError(f"{path} does not run: {e}") from e
+    return result.stdout if result.returncode == 0 else ""
+
+
+def identify(path: str) -> str:
+    """The version of the git-backport at PATH, if it has what subsync uses.
+
+    Checks the commit subcommand, every option command() passes and the
+    pending subcommands, not just the name: the kernel tools repo has an
+    unrelated script also called git-backport.
+    """
+    commit = _help(path, "commit")
+    if not USAGE_RE.search(commit):
+        raise BackportError(
+            f"{path} has no commit subcommand, so it is not {URL} "
+            "(the kernel tools repo has a script of the same name), put the right one first in PATH"
+        )
+    missing = [o for o in OPTIONS if not re.search(rf"(?<![\w-]){o}(?![\w-])", commit)]
+    pending_help = _help(path, "pending")
+    missing += [
+        f"pending {c}" for c in PENDING if not re.search(rf"^\s+{c}\s", pending_help, re.MULTILINE)
+    ]
+    if missing:
+        raise BackportError(f"{path} lacks {', '.join(missing)}, update it from {URL}")
+    # identified, so --version is safe to run now
+    version = subprocess.run(
+        [path, "--version"], capture_output=True, text=True, timeout=10, check=False
+    ).stdout.strip()
+    return version or "unknown version"
 
 
 def pending(repo: pygit2.Repository) -> str | None:
@@ -27,7 +77,7 @@ def pending(repo: pygit2.Repository) -> str | None:
 
 def command(shas: Sequence[str], remote: str, ref: str, jira_url: str) -> list[str]:
     # git-backport defaults to origin/main, so remote and ref are always explicit
-    return ["git-backport", "commit", "--remote", remote, "--ref", ref, "-j", jira_url, *shas]
+    return ["git-backport", "commit", "--remote", remote, "--ref", ref, "--jira", jira_url, *shas]
 
 
 def backport(shas: Sequence[str], remote: str, ref: str, jira_url: str) -> None:
