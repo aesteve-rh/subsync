@@ -133,6 +133,50 @@ def test_sync_nothing_to_apply(run: Run, kernel: Kernel, sync_args: list[str]) -
     assert r.exit_code == 1 and "nothing to apply, see subsync plan" in r.output
 
 
+def test_plan_file(
+    run: Run, kernel: Kernel, plan_args: list[str], vulns_dir: Path, git_backport: str
+) -> None:
+    path = kernel.path / "can.plan"
+    r = run("plan", "-o", str(path), *plan_args)
+    assert r.exit_code == 0, r.output
+    text = path.read_text()
+    assert text.startswith("# CAN on rhel-10.4: up to v1, plus mainline fixes in upstream/master")
+    # promote fix2 from review, apply fix before postfix, delete path
+    entries = {line.split()[1]: line for line in text.splitlines() if line[:1].isalpha()}
+    sha = {n: short(kernel, n) for n in ("fix2", "fix", "postfix", "path")}
+    entries[sha["fix2"]] = entries[sha["fix2"]].replace("review", "apply ", 1)
+    first = [entries.pop(sha["fix2"]), entries.pop(sha["fix"]), entries.pop(sha["postfix"])]
+    del entries[sha["path"]]
+    path.write_text("\n".join(first + list(entries.values())) + "\n")
+
+    # no labels or tag: the plan file is the selection
+    r = run("sync", "-y", "--plan", str(path), "--vulns", str(vulns_dir), "-j", "RHEL-1")
+    assert r.exit_code == 0, r.output
+    assert f"{path} on rhel-10.4: 3 commits to apply (0 fixing CVEs)" in r.output
+    assert "5 commits are left for review" in r.output
+    log = git(kernel.path, "log", "--format=%s", "origin/main..")
+    # newest first: applied in the file's order
+    assert log.split("\n") == [f"backport {kernel.sha[n]}" for n in ("postfix", "fix", "fix2")]
+
+
+@pytest.mark.parametrize(
+    "content, message",
+    [
+        ("apply " + "e" * 12, f"{'e' * 12} in PLAN is not a local commit, fetch upstream"),
+        ("pick 123456789abc", "PLAN:1: want <apply|review|skip> <sha>, got: pick"),
+        ("# all deleted", "nothing to apply"),
+    ],
+)
+def test_plan_file_errors(
+    run: Run, kernel: Kernel, vulns_dir: Path, git_backport: str, content: str, message: str
+) -> None:
+    path = kernel.path / "can.plan"
+    path.write_text(content + "\n")
+    r = run("sync", "-y", "--plan", str(path), "--vulns", str(vulns_dir), "-j", "RHEL-1")
+    assert r.exit_code == 1
+    assert message.replace("PLAN", str(path)) in r.output
+
+
 def test_conflict_then_cve(
     run: Run,
     kernel: Kernel,

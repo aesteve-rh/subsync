@@ -57,6 +57,16 @@ class Candidate:
     def short(self) -> str:
         return self.sha[:12]
 
+    @property
+    def notes(self) -> str:
+        """CVEs, what it fixes and why it is not applied, for the plan."""
+        notes = [*self.cves]
+        if self.fixes:
+            notes.append("fixes " + ", ".join(s[:12] for s in self.fixes))
+        if self.reason:
+            notes.append(self.reason)
+        return "; ".join(notes)
+
 
 def excludes_path() -> Path:
     """The exclude list shared with subsys-commits.py."""

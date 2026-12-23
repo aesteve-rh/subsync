@@ -43,7 +43,7 @@ class Context:
     branch: str
     remote: str
     ref: str
-    tag: str
+    tag: str | None  # not needed to apply a plan file
     tree: str  # kerneloscope tree name
     kerneloscope: Kerneloscope
     owners: Owners | None  # loaded only when labels are given
@@ -137,8 +137,6 @@ class Preflight:
         """The resolved state. Only valid once run() reported no failure."""
         if self.repo is None or not self.repo.workdir or not self.branch or not self.tree:
             raise RuntimeError("context() before a successful preflight")
-        if not self.tag:
-            raise RuntimeError("context() needs a tag")
         return Context(
             repo=self.repo,
             workdir=self.repo.workdir,

@@ -246,9 +246,8 @@ def test_context_needs_a_successful_run(pf: Preflight) -> None:
     with pytest.raises(RuntimeError, match="before a successful preflight"):
         Preflight().context()
     pf.check_tree()
-    pf.tag = None
-    with pytest.raises(RuntimeError, match="needs a tag"):
-        pf.context()
+    pf.tag = None  # applying a plan file needs no tag
+    assert pf.context().tag is None
 
 
 def test_local_preflight(kernel: Kernel, vulns_dir: Path) -> None:

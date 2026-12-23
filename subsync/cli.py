@@ -8,11 +8,12 @@ from typing import Any, TypeVar
 import click
 import pygit2
 
-from . import __version__, checks, config
+from . import __version__, checks, config, planfile
 from .backport import BackportError, backport
 from .collect import Candidate, Collector, Status, load_excluded
 from .kerneloscope import KerneloscopeError
 from .owners import OwnersError, paths_to_regex
+from .planfile import PlanError
 from .rewrite import Report, RewriteError, add_cve_lines
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -86,7 +87,7 @@ class _Group(click.Group):
     def invoke(self, ctx: click.Context) -> Any:
         try:
             return super().invoke(ctx)
-        except (BackportError, OwnersError, KerneloscopeError, RewriteError) as e:
+        except (BackportError, OwnersError, KerneloscopeError, RewriteError, PlanError) as e:
             raise click.ClickException(str(e)) from e
         except subprocess.CalledProcessError as e:
             stderr = e.stderr.strip() if isinstance(e.stderr, str) else ""
@@ -106,6 +107,7 @@ def _collect(
     if include is None:
         # no path filter would make kerneloscope return the whole tree
         raise click.ClickException(f"no paths for {' '.join(labels)} in owners.yaml, use --path")
+    assert ctx.tag  # _require_selection checked it
     cands = Collector(
         kscope=ctx.kerneloscope,
         repo_path=ctx.workdir,
@@ -124,22 +126,19 @@ def _collect(
     return cands
 
 
+def _title(what: str, ctx: checks.Context) -> str:
+    return f"{what} on {ctx.tree}: up to {ctx.tag}, plus mainline fixes in {ctx.remote}/{ctx.ref}"
+
+
 def _print_plan(cands: list[Candidate], what: str, ctx: checks.Context) -> None:
-    click.echo(
-        f"{what} on {ctx.tree}: up to {ctx.tag}, plus mainline fixes in {ctx.remote}/{ctx.ref}"
-    )
+    click.echo(_title(what, ctx))
     for status in Status:
         group = [c for c in cands if c.status == status]
         cves = sum(1 for c in group if c.cves)
         count = f"{len(group)}, {cves} fixing CVEs" if ctx.cves else f"{len(group)}"
         click.secho(f"\n{status} ({count})", bold=True)
         for c in group:
-            notes = [*c.cves]
-            if c.fixes:
-                notes.append("fixes " + ", ".join(s[:12] for s in c.fixes))
-            if c.reason:
-                notes.append(c.reason)
-            note = f"  [{'; '.join(notes)}]" if notes else ""
+            note = f"  [{c.notes}]" if c.notes else ""
             click.echo(f"  {c.short} {c.source:8} {c.subject}{note}")
 
 
@@ -153,6 +152,16 @@ def _print_report(report: Report) -> None:
     if report.unknown:
         shown = " ".join(report.unknown[:10]) + (" ..." if len(report.unknown) > 10 else "")
         click.echo(f"{len(report.unknown)} commits quote no upstream commit, left alone: {shown}")
+
+
+def _resolve(ctx: checks.Context, sha: str, plan_file: str) -> str:
+    """The full sha of a plan file entry."""
+    try:
+        return str(ctx.repo.revparse_single(sha).peel(pygit2.Commit).id)
+    except (KeyError, ValueError) as e:  # ValueError: ambiguous or not a commit
+        raise click.ClickException(
+            f"{sha} in {plan_file} is not a local commit, fetch {ctx.remote}"
+        ) from e
 
 
 def _require_selection(tag: str | None, labels: tuple[str, ...], paths: tuple[str, ...]) -> None:
@@ -190,6 +199,12 @@ def doctor(
 @_vulns
 @_selection
 @click.option("--ids", is_flag=True, help="Print only the full shas to apply, in order.")
+@click.option(
+    "-o",
+    "--output",
+    type=click.Path(dir_okay=False),
+    help="Also write the plan to this file, to edit and apply with sync --plan.",
+)
 def plan(
     remote: str,
     ref: str,
@@ -201,6 +216,7 @@ def plan(
     paths: tuple[str, ...],
     series: bool,
     ids: bool,
+    output: str | None,
 ) -> None:
     """Show what would be backported, without touching the tree."""
     _require_selection(tag, labels, paths)
@@ -216,6 +232,8 @@ def plan(
     )
     ctx = checks.preflight(pf)
     cands = _collect(ctx, labels, paths, series)
+    if output:
+        planfile.write(output, cands, _title(" ".join(labels + paths), ctx))
     if ids:
         for c in cands:
             if c.status == Status.APPLY:
@@ -230,6 +248,12 @@ def plan(
 @_selection
 @click.option("-j", "--jira", required=True, help="Jira ticket ID, e.g. RHEL-317768.")
 @click.option("-y", "--yes", is_flag=True, help="Apply without asking for confirmation.")
+@click.option(
+    "--plan",
+    "plan_file",
+    type=click.Path(dir_okay=False),
+    help="Apply this plan file (from plan -o) instead of building the plan.",
+)
 def sync(
     remote: str,
     ref: str,
@@ -242,9 +266,11 @@ def sync(
     series: bool,
     jira: str,
     yes: bool,
+    plan_file: str | None,
 ) -> None:
     """Apply the plan to the current branch with git-backport, under JIRA."""
-    _require_selection(tag, labels, paths)
+    if not plan_file:
+        _require_selection(tag, labels, paths)
     pf = checks.Preflight(
         remote=remote,
         ref=ref,
@@ -253,17 +279,24 @@ def sync(
         jira=jira,
         vulns=vulns,
         owners=owners,
-        need_owners=bool(labels),
+        need_owners=bool(labels) and not plan_file,
     )
     ctx = checks.preflight(pf)
-    cands = _collect(ctx, labels, paths, series)
-    shas = [c.sha for c in cands if c.status == Status.APPLY]
-    review = sum(1 for c in cands if c.status == Status.REVIEW)
+    if plan_file:
+        what = plan_file
+        entries = planfile.read(plan_file)
+        shas = [_resolve(ctx, sha, plan_file) for s, sha in entries if s == Status.APPLY]
+        review = sum(1 for s, _ in entries if s == Status.REVIEW)
+    else:
+        what = " ".join(labels + paths)
+        cands = _collect(ctx, labels, paths, series)
+        shas = [c.sha for c in cands if c.status == Status.APPLY]
+        review = sum(1 for c in cands if c.status == Status.REVIEW)
     if not shas:
         raise click.ClickException("nothing to apply, see subsync plan")
-    cves = sum(1 for c in cands if c.status == Status.APPLY and c.cves)
+    cves = sum(1 for sha in shas if ctx.cves and ctx.cves.lookup(sha))
     click.echo(
-        f"{' '.join(labels + paths)} on {ctx.tree}: {len(shas)} commits to apply "
+        f"{what} on {ctx.tree}: {len(shas)} commits to apply "
         f"({cves} fixing CVEs) on branch {ctx.branch}, under {jira}"
     )
     if not yes:

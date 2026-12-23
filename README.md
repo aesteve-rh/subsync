@@ -80,6 +80,10 @@ subsync plan --tag v7.3 can --ids
 # apply the plan to the current branch under a Jira ticket
 subsync sync --tag v7.3 can -j RHEL-317768
 
+# or write the plan to a file, edit it, and apply exactly that
+subsync plan --tag v7.3 can -o can.plan
+subsync sync --plan can.plan -j RHEL-317768
+
 # add CVE lines to backports already on the branch
 subsync cve
 ```
@@ -96,6 +100,8 @@ subsync cve
 | `--vulns` | `$SUBSYNC_VULNS` | Local clone of the vulns repo. Adds CVE IDs to the plan. Required by `sync` and `cve`. |
 | `-j`, `--jira` | | `sync`: Jira ticket ID, rendered as `https://redhat.atlassian.net/browse/<ID>`. |
 | `-y`, `--yes` | off | `sync`: apply without asking for confirmation. |
+| `-o`, `--output` | | `plan`: also write the plan to this file. |
+| `--plan` | | `sync`: apply this plan file instead of building the plan; labels, paths and `--tag` are then not needed. |
 
 ## The plan
 
@@ -107,9 +113,11 @@ order (the order they would be applied in):
   applied (`fix`, `revert`)
 * **review**: partial backports, commits reverted upstream, series siblings,
   commits that only mention a candidate, commits after the tag without a
-  `Fixes:` tag, and fixes of commits under review
+  `Fixes:` tag, treewide commits (20 or more files outside the paths, and
+  more outside than inside), and fixes of commits under review
 * **skip**: commits not in mainline yet, not in the local `upstream/master`,
-  or listed in the exclude file
+  listed in the exclude file, reverts of commits that are not applied, and
+  the same patch merged a second time under another sha
 
 ```
 can on rhel-10.4: up to v7.3, plus mainline fixes in upstream/master
@@ -134,9 +142,25 @@ there.
 `subsync sync` builds the same plan, shows how many commits it will apply,
 asks for confirmation, and hands the **apply** group to git-backport in
 one batch, in plan order. Once they are applied, it adds the `CVE:` lines
-(see [CVE lines](#cve-lines)). Commits under review are not applied; check
-them with `subsync plan` and apply the ones you want with git-backport
-directly.
+(see [CVE lines](#cve-lines)). Commits under review are not applied.
+
+To decide on them first, write the plan to a file with `subsync plan -o
+FILE`:
+
+```
+# can on rhel-10.4: up to v7.3, plus mainline fixes in upstream/master
+#
+# <action> <sha> <subject>  # notes
+# Actions: apply, review, skip. sync --plan applies the apply lines, in
+# this order; change an action, or delete a line, to change the plan.
+apply  9ad86d377ef4 can: hi311x: hi3110_can_ist(): fix potential use-after-free  # CVE-2024-56651
+review 1a2b3c4d5e6f can: dev: add a helper  # partially backported already
+```
+
+Edit it like a rebase todo list, then `subsync sync --plan FILE -j <ID>`
+applies the **apply** lines in the file's order. The file is the whole
+selection: no labels, paths or `--tag`, and kerneloscope is not queried
+again. Any sha in it must be a local commit.
 
 git-backport takes the commits from the local branch named like `--ref`
 (`master` by default), so that branch must contain `<remote>/<ref>`.
