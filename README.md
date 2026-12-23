@@ -237,15 +237,15 @@ no git-backport queue or `git am` is in progress, and the vulns repo.
 
 ## Development
 
-Install with the development tools (mypy, ruff) in the venv:
+Install with the development tools (pytest, mypy, ruff) in the venv:
 
 ```bash
 pip install -e '.[dev]'
 ```
 
 ```bash
-# tests
-python3 tests/test_subsync.py   # or: python3 -m pytest tests/
+# tests, with a coverage report
+pytest --cov --cov-report=term-missing
 
 # type check (strict, settings in pyproject.toml)
 mypy subsync/ tests/
