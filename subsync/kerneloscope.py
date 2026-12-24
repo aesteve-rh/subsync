@@ -5,10 +5,13 @@
 
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from functools import cached_property
 from typing import Any, TypedDict
+
+from .log import log
 
 SERVER = "https://kerneloscope.engineering.redhat.com/rpc"
 TIMEOUT = 60  # seconds per request; a half open VPN otherwise hangs forever
@@ -50,6 +53,8 @@ class Kerneloscope:
             method="POST",
             headers={"Content-Type": "application/json"},
         )
+        log.debug("kerneloscope %s %s", name, data.decode())
+        start = time.monotonic()
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
                 result = json.load(resp)
@@ -61,6 +66,7 @@ class Kerneloscope:
             raise KerneloscopeError(f"kerneloscope server returned error: {result['error']}")
         if "result" not in result:
             raise KerneloscopeError("unknown kerneloscope server response")
+        log.debug("kerneloscope %s answered in %.1fs", name, time.monotonic() - start)
         return result["result"]
 
     def rows(self, name: str, **kwargs: Any) -> list[Row]:

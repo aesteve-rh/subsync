@@ -12,6 +12,7 @@ from . import __version__, checks, config, planfile
 from .backport import BackportError, backport, forget, resume
 from .collect import Candidate, Collector, Status, load_excluded
 from .kerneloscope import KerneloscopeError
+from .log import SubsyncError, log, setup
 from .owners import OwnersError, paths_to_regex
 from .planfile import PlanError
 from .rewrite import Report, RewriteError, add_cve_lines
@@ -88,10 +89,10 @@ class _Group(click.Group):
         try:
             return super().invoke(ctx)
         except (BackportError, OwnersError, KerneloscopeError, RewriteError, PlanError) as e:
-            raise click.ClickException(str(e)) from e
+            raise SubsyncError(str(e)) from e
         except subprocess.CalledProcessError as e:
             stderr = e.stderr.strip() if isinstance(e.stderr, str) else ""
-            raise click.ClickException(f"{' '.join(e.cmd)} failed: {stderr}") from e
+            raise SubsyncError(f"{' '.join(e.cmd)} failed: {stderr}") from e
 
 
 def _collect(
@@ -106,7 +107,7 @@ def _collect(
         include = f"{include}|{extra}" if include else extra
     if include is None:
         # no path filter would make kerneloscope return the whole tree
-        raise click.ClickException(f"no paths for {' '.join(labels)} in owners.yaml, use --path")
+        raise SubsyncError(f"no paths for {' '.join(labels)} in owners.yaml, use --path")
     assert ctx.tag  # _require_selection checked it
     cands = Collector(
         kscope=ctx.kerneloscope,
@@ -144,14 +145,14 @@ def _print_plan(cands: list[Candidate], what: str, ctx: checks.Context) -> None:
 
 def _print_report(report: Report) -> None:
     if report.tagged:
-        click.echo(f"Added CVE lines to {len(report.tagged)} commits:")
+        log.info("Added CVE lines to %d commits:", len(report.tagged))
         for sha, cves in report.tagged.items():
-            click.echo(f"  {sha[:12]} {', '.join(cves)}")
+            log.info("  %s %s", sha[:12], ", ".join(cves))
     else:
-        click.echo("No CVE lines to add.")
+        log.info("No CVE lines to add.")
     if report.unknown:
         shown = " ".join(report.unknown[:10]) + (" ..." if len(report.unknown) > 10 else "")
-        click.echo(f"{len(report.unknown)} commits quote no upstream commit, left alone: {shown}")
+        log.info("%d commits quote no upstream commit, left alone: %s", len(report.unknown), shown)
 
 
 def _resolve(ctx: checks.Context, sha: str, plan_file: str) -> str:
@@ -159,21 +160,22 @@ def _resolve(ctx: checks.Context, sha: str, plan_file: str) -> str:
     try:
         return str(ctx.repo.revparse_single(sha).peel(pygit2.Commit).id)
     except (KeyError, ValueError) as e:  # ValueError: ambiguous or not a commit
-        raise click.ClickException(
-            f"{sha} in {plan_file} is not a local commit, fetch {ctx.remote}"
-        ) from e
+        raise SubsyncError(f"{sha} in {plan_file} is not a local commit, fetch {ctx.remote}") from e
 
 
 def _require_selection(tag: str | None, labels: tuple[str, ...], paths: tuple[str, ...]) -> None:
     if not tag:
-        raise click.ClickException("--tag is required")
+        raise SubsyncError("--tag is required")
     if not labels and not paths:
-        raise click.ClickException("give subsystem LABELS and/or --path")
+        raise SubsyncError("give subsystem LABELS and/or --path")
 
 
 @click.group(cls=_Group)
 @click.version_option(__version__)
-def cli() -> None:
+@click.option(
+    "-v", "--verbose", is_flag=True, help="Also show kerneloscope calls and git commands."
+)
+def cli(verbose: bool) -> None:
     """Sync a kernel subsystem to an upstream tag.
 
     Builds the backport list for a subsystem (owners.yaml LABELS and/or
@@ -181,6 +183,7 @@ def cli() -> None:
     found via kerneloscope, then applies it with git-backport under a Jira
     ticket.
     """
+    setup(verbose)
 
 
 @cli.command()
@@ -293,21 +296,26 @@ def sync(
         shas = [c.sha for c in cands if c.status == Status.APPLY]
         review = sum(1 for c in cands if c.status == Status.REVIEW)
     if not shas:
-        raise click.ClickException("nothing to apply, see subsync plan")
+        raise SubsyncError("nothing to apply, see subsync plan")
     cves = sum(1 for sha in shas if ctx.cves and ctx.cves.lookup(sha))
-    click.echo(
-        f"{what} on {ctx.tree}: {len(shas)} commits to apply "
-        f"({cves} fixing CVEs) on branch {ctx.branch}, under {jira}"
+    log.info(
+        "%s on %s: %d commits to apply (%d fixing CVEs) on branch %s, under %s",
+        what,
+        ctx.tree,
+        len(shas),
+        cves,
+        ctx.branch,
+        jira,
     )
     if not yes:
         click.confirm("Apply?", abort=True)
     base = backport(ctx.repo, shas, ctx.remote, ctx.ref, checks.jira_url(jira))
-    click.echo(f"Applied {len(shas)} commits.")
+    log.info("Applied %d commits.", len(shas))
     if ctx.cves:  # sync requires a vulns repo, so always set here
         _print_report(add_cve_lines(ctx.repo, ctx.branch, base, ctx.cves))
     forget(ctx.repo)
     if review:
-        click.echo(f"{review} commits are left for review, see subsync plan.")
+        log.info("%d commits are left for review, see subsync plan.", review)
 
 
 @cli.command("continue")
@@ -321,7 +329,7 @@ def continue_(vulns: str | None) -> None:
     """
     ctx = checks.local_preflight(checks.Preflight(vulns=vulns), resume=True)
     base = resume(ctx.repo)
-    click.echo("Applied the remaining commits.")
+    log.info("Applied the remaining commits.")
     _print_report(add_cve_lines(ctx.repo, ctx.branch, base, ctx.cves))
     forget(ctx.repo)
 
@@ -341,14 +349,14 @@ def cve(vulns: str | None, base: str | None) -> None:
     if base is None:
         upstream = ctx.repo.branches.local[ctx.branch].upstream
         if upstream is None:  # pygit2 has no exception for this, only None
-            raise click.ClickException(f"branch {ctx.branch} tracks nothing, pass BASE")
+            raise SubsyncError(f"branch {ctx.branch} tracks nothing, pass BASE")
         fork = ctx.repo.merge_base(head, upstream.peel(pygit2.Commit).id)
         if fork is None:
-            raise click.ClickException(f"{ctx.branch} and {upstream.branch_name} share no history")
+            raise SubsyncError(f"{ctx.branch} and {upstream.branch_name} share no history")
         base_id = fork
     else:
         try:
             base_id = ctx.repo.revparse_single(base).peel(pygit2.Commit).id
         except (KeyError, ValueError) as e:
-            raise click.ClickException(f"unknown revision {base}") from e
+            raise SubsyncError(f"unknown revision {base}") from e
     _print_report(add_cve_lines(ctx.repo, ctx.branch, base_id, ctx.cves))

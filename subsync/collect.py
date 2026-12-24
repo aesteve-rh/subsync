@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .git import Git
 from .kerneloscope import Kerneloscope, Row
+from .log import log
 
 
 class Status(str, Enum):
@@ -189,7 +190,10 @@ class Collector:
 
     def _add_up_to_tag(self) -> None:
         """Commits on the paths up to the tag."""
-        for row in self._path_commits(top=self.tag):
+        log.info("Asking kerneloscope for the commits on the paths up to %s", self.tag)
+        rows = self._path_commits(top=self.tag)
+        log.info("  %d not in %s", len(rows), self.tree)
+        for row in rows:
             cand = self._add(row, "path")
             if cand and row.get("is_partial"):
                 cand.status, cand.reason = Status.REVIEW, "partially backported already"
@@ -199,8 +203,11 @@ class Collector:
     def _add_post_tag(self) -> None:
         """Commits on the paths after the tag: mainline fixes apply, the rest is reviewed."""
         post_tag = set(self.git.rev_list(f"{self.tag}..{self.upstream}"))
-        for row in self._path_commits():
-            if row["merge"] or row["commit"] in self.cands or row["commit"] not in post_tag:
+        log.info("Asking kerneloscope for the commits on the paths after %s", self.tag)
+        rows = [r for r in self._path_commits() if r["commit"] in post_tag]
+        log.info("  %d in %s", len(rows), self.upstream)
+        for row in rows:
+            if row["merge"] or row["commit"] in self.cands:
                 continue
             if FIXES_RE.search(self.git.message(row["commit"])):
                 self._add(row, "postfix")
@@ -249,6 +256,7 @@ class Collector:
 
     def _add_series(self) -> None:
         """Other commits of upstream series that are already selected in part."""
+        log.info("Asking kerneloscope for the rest of their upstream series")
         for row in self.k.rows(
             "get_missing_series",
             tree=self.tree,
@@ -263,6 +271,7 @@ class Collector:
 
     def _add_fixes(self) -> None:
         """Missing fixes, reverts and mentions of anything selected."""
+        log.info("Asking kerneloscope for missing fixes and reverts")
         for row in self.k.rows(
             "get_missing_fixes",
             tree=self.tree,

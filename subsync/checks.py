@@ -16,6 +16,7 @@ from . import config
 from .backport import BackportError, identify, pending
 from .cve import VULNS_URL, Vulns, VulnsError
 from .kerneloscope import Kerneloscope, KerneloscopeError, infer_tree
+from .log import SubsyncError
 from .owners import Owners, OwnersError
 
 
@@ -311,11 +312,11 @@ class Preflight:
 
 
 def _raise_failed(results: list[Result]) -> None:
-    """Raise click.ClickException listing every failed check."""
+    """Raise SubsyncError listing every failed check."""
     failed = [r for r in results if not r.ok]
     if failed:
         msg = "\n".join(f"  {r.name}: {r.detail}" for r in failed)
-        raise click.ClickException(f"preflight failed:\n{msg}")
+        raise SubsyncError(f"preflight failed:\n{msg}")
 
 
 def preflight(pf: Preflight) -> Context:

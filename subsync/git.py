@@ -6,6 +6,8 @@ from collections.abc import Iterable
 
 import pygit2
 
+from .log import log
+
 
 class Git:
     """A local repository: the git CLI for history and diffs, which libgit2
@@ -16,6 +18,7 @@ class Git:
         self.repo = pygit2.Repository(path)
 
     def run(self, *args: str, input: str | None = None) -> str:
+        log.debug("git %s", " ".join(args))
         return subprocess.run(
             ["git", "-C", self.path, *args],
             input=input,

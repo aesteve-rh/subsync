@@ -105,6 +105,11 @@ subsync cve
 | `-y`, `--yes` | off | `sync`: apply without asking for confirmation. |
 | `-o`, `--output` | | `plan`: also write the plan to this file. |
 | `--plan` | | `sync`: apply this plan file instead of building the plan; labels, paths and `--tag` are then not needed. |
+| `-v`, `--verbose` | off | Before the subcommand (`subsync -v plan ...`): also show kerneloscope calls and git commands. |
+
+Note: stdout carries only data, i.e., the plan, `--ids`, and the `doctor` checks,
+to read or pipe. What subsync does meanwhile, like each kerneloscope query,
+goes to stderr, with warnings and errors as `ERROR: message`.
 
 ## The plan
 

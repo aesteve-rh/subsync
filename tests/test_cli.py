@@ -41,7 +41,7 @@ def short(k: Kernel, name: str) -> str:
 def test_plan(run: Run, kernel: Kernel, plan_args: list[str]) -> None:
     r = run("plan", *plan_args)
     assert r.exit_code == 0, r.output
-    lines = r.output.splitlines()
+    lines = r.stdout.splitlines()
     assert lines[0] == "CAN on rhel-10.4: up to v1, plus mainline fixes in upstream/master"
     assert [line for line in lines if line.startswith(("apply", "review", "skip"))] == [
         "apply (3)",
@@ -59,7 +59,7 @@ def test_plan(run: Run, kernel: Kernel, plan_args: list[str]) -> None:
 
 def test_plan_ids(run: Run, kernel: Kernel, plan_args: list[str]) -> None:
     r = run("plan", "--ids", *plan_args)
-    assert r.output.split() == [kernel.sha[n] for n in ("path", "postfix", "fix")]
+    assert r.stdout.split() == [kernel.sha[n] for n in ("path", "postfix", "fix")]
 
 
 def test_plan_vulns(run: Run, kernel: Kernel, plan_args: list[str], vulns_dir: Path) -> None:
@@ -92,6 +92,26 @@ def test_plan_errors(run: Run, owners_file: Path, args: list[str], message: str)
     assert r.exit_code == 1
     assert message in r.output
     assert "Traceback" not in r.output
+
+
+def test_output_streams(run: Run, kernel: Kernel, plan_args: list[str]) -> None:
+    # data alone on stdout, what happens meanwhile on stderr
+    r = run("plan", *plan_args)
+    assert r.stdout.startswith("CAN on rhel-10.4")
+    assert r.stderr.splitlines() == [
+        "Asking kerneloscope for the commits on the paths up to v1",
+        "  4 not in rhel-10.4",
+        "Asking kerneloscope for the commits on the paths after v1",
+        "  2 in upstream/master",
+        "Asking kerneloscope for the rest of their upstream series",
+        "Asking kerneloscope for missing fixes and reverts",
+    ]
+    r = run("plan", "--owners", plan_args[3], "--tag", "v1")
+    assert r.stdout == "" and r.stderr == "ERROR: give subsystem LABELS and/or --path\n"
+    # debug lines only with -v
+    assert "git rev-list" not in run("plan", *plan_args).output
+    r = run("-v", "plan", *plan_args)
+    assert r.stderr.startswith("git rev-list ") and r.stdout.startswith("CAN on")
 
 
 def test_git_errors_are_clean(run: Run, kernel: Kernel, plan_args: list[str]) -> None:

@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pygit2
 
+from .log import log
+
 URL = "https://github.com/mripard/git-backport"
 
 # git-backport keeps its queue here, inside the git dir
@@ -89,6 +91,7 @@ STOPPED = (
 
 
 def _run(cmd: list[str]) -> None:
+    log.debug("%s", " ".join(cmd))
     if subprocess.run(cmd, check=False).returncode:
         raise BackportError(STOPPED)
 
