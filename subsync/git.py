@@ -30,6 +30,24 @@ class Git:
     def rev_list(self, *args: str) -> list[str]:
         return self.run("rev-list", *args).split()
 
+    def resolve(self, rev: str) -> str | None:
+        """The full sha of the commit REV names, None if there is none."""
+        try:
+            return str(self.repo.revparse_single(rev).peel(pygit2.Commit).id)
+        except (KeyError, ValueError):  # ValueError: ambiguous, or not a commit
+            return None
+
+    def merge_base(self, a: str, b: str) -> str:
+        return self.run("merge-base", a, b).strip()
+
+    def quoted(self, shas: Iterable[str], span: str) -> set[str]:
+        """Which of SHAS a commit message in SPAN mentions, like the
+        "commit <sha>" line of a backport. One pass over SPAN."""
+        shas = list(shas)
+        greps = [f"--grep={sha}" for sha in shas]
+        text = self.run("log", "-F", "--format=%B", *greps, span) if shas else ""
+        return {sha for sha in shas if sha in text}
+
     def message(self, sha: str) -> str:
         """The commit message of SHA, empty if it is not a local commit."""
         try:

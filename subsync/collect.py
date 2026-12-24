@@ -28,6 +28,7 @@ class Status(str, Enum):
 
 
 FIXES_RE = re.compile(r"^Fixes:", re.MULTILINE)
+FIXES_TARGET_RE = re.compile(r"^Fixes:\s*([0-9a-f]{8,40})", re.MULTILINE)
 REVERTS_RE = re.compile(r"^This reverts commit ([0-9a-f]{12,40})", re.MULTILINE)
 
 # A commit selected by its paths is treewide, and goes to review, when it
@@ -53,6 +54,7 @@ class Candidate:
     fixed_by: list[str] = field(default_factory=list)  # shas fixing this commit
     fixes: list[str] = field(default_factory=list)  # candidate shas this commit fixes
     cves: list[str] = field(default_factory=list)  # CVE IDs this commit fixes
+    lacks: list[str] = field(default_factory=list)  # Fixes: targets in neither tree nor plan
 
     @property
     def short(self) -> str:
@@ -64,6 +66,8 @@ class Candidate:
         notes = [*self.cves]
         if self.fixes:
             notes.append("fixes " + ", ".join(s[:12] for s in self.fixes))
+        if self.lacks:
+            notes.append("fixes " + ", ".join(s[:12] for s in self.lacks) + ", not in the tree")
         if self.reason:
             notes.append(self.reason)
         return "; ".join(notes)
@@ -335,6 +339,32 @@ class Collector:
             else:
                 first[pid] = cand
 
+    def _note_missing_targets(self) -> None:
+        """Note the Fixes: targets that neither the tree nor the plan has.
+
+        The target may be needed too, or the fix may only matter with it;
+        the review decides. The tree has a target if the current branch
+        forked from upstream after it, or backported it since (a backport
+        quotes its upstream sha).
+        """
+        targets: dict[str, list[Candidate]] = {}  # full sha -> candidates fixing it
+        for cand in self.cands.values():
+            if cand.status == Status.SKIP:
+                continue
+            for short in FIXES_TARGET_RE.findall(self.git.message(cand.sha)):
+                sha = self.git.resolve(short)
+                if sha and sha not in self.cands:
+                    targets.setdefault(sha, []).append(cand)
+        if not targets:
+            return
+        log.info("Checking which Fixes: targets the tree lacks")
+        fork = self.git.merge_base("HEAD", self.upstream)
+        lacking = {sha for sha in targets if not self.git.is_ancestor(sha, fork)}
+        lacking -= self.git.quoted(lacking, f"{fork}..HEAD")
+        for sha in lacking:
+            for cand in targets[sha]:
+                cand.lacks.append(sha)
+
     def collect(self) -> list[Candidate]:
         order = self._topo_order()
         # order matters: series and fixes are looked up for what is selected so far
@@ -345,4 +375,5 @@ class Collector:
         self._skip_unapplied_reverts()
         self._skip_unfetchable(order)
         self._skip_duplicates(order)
+        self._note_missing_targets()
         return sorted(self.cands.values(), key=lambda c: order.get(c.sha, len(order)))

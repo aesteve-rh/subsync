@@ -147,6 +147,11 @@ Each line shows the short sha, where the commit comes from and its
 subject, followed by notes: the CVE IDs it fixes (with `--vulns`), the
 candidates it fixes, and why it is under review or skipped.
 
+`fixes <sha>, not in the tree` marks a commit whose `Fixes:` target is in
+neither the plan nor the tree: the current branch forked from upstream
+before it, and no commit on the branch since quotes it. The target may be
+needed too, or the fix may only matter with it, so check those by hand.
+
 The exclude file is shared with subsys-commits.py:
 `~/.config/subsys-commits.excludes` (`subsys-commits.py --exclude` writes
 it). Sections `[all]`, `[<tree name>]` and `[rhel-X.Y]` apply as they do

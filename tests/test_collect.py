@@ -37,10 +37,8 @@ def test_status_prints_as_value() -> None:
     assert f"{Status.REVIEW}" == "review"
 
 
-def collect(k: Kernel, **kwargs: object) -> list[tuple[str, str, str, str]]:
-    """(name, status, source, reason) of each candidate, in plan order."""
-    names = {sha: name for name, sha in k.sha.items()}
-    cands = Collector(
+def collector(k: Kernel, **kwargs: object) -> Collector:
+    return Collector(
         kscope=k.kscope,
         repo_path=str(k.path),
         tree="rhel-10.4",
@@ -49,8 +47,15 @@ def collect(k: Kernel, **kwargs: object) -> list[tuple[str, str, str, str]]:
         ref="master",
         include="^net/can/",
         **kwargs,  # type: ignore[arg-type]
-    ).collect()
-    return [(names[c.sha], str(c.status), c.source, c.reason) for c in cands]
+    )
+
+
+def collect(k: Kernel, **kwargs: object) -> list[tuple[str, str, str, str]]:
+    """(name, status, source, reason) of each candidate, in plan order."""
+    names = {sha: name for name, sha in k.sha.items()}
+    return [
+        (names[c.sha], str(c.status), c.source, c.reason) for c in collector(k, **kwargs).collect()
+    ]
 
 
 PLAN = [
@@ -231,3 +236,29 @@ def test_collect_from_tree_origin(kernel: Kernel) -> None:
         ("unfetched", "skip"),
         ("next", "skip"),
     ]
+
+
+def test_collect_notes_fixes_of_commits_the_tree_lacks(kernel: Kernel) -> None:
+    p = kernel.path
+    fork = git(p, "merge-base", "work", "upstream/master")
+    git(p, "checkout", "-q", "master")
+    board = commit(p, "arm64: dts: board")  # off the paths, not in the tree
+    backported = commit(p, "arm64: dts: other board")
+    git(p, "update-ref", "refs/remotes/upstream/master", "HEAD")
+    git(p, "checkout", "-q", "work")
+    commit(p, f"arm64: dts: other board\n\ncommit {backported}")  # the tree's backport
+    add_upstream(
+        kernel,
+        [
+            ("fix_board", f'can: fix board\n\nFixes: {board[:12]} ("arm64: dts: board")', {}),
+            ("fix_backported", f'can: fix other\n\nFixes: {backported[:12]} ("x")', {}),
+            ("fix_old", f'can: fix old\n\nFixes: {fork[:12]} ("base")', {}),
+            ("fix_path", f'can: fix path\n\nFixes: {kernel.sha["path"][:12]} ("can: path")', {}),
+        ],
+    )
+    names = {sha: name for name, sha in kernel.sha.items()}
+    cands = {names[c.sha]: c for c in collector(kernel).collect()}
+    assert cands["fix_board"].lacks == [board]
+    assert cands["fix_board"].notes == f"fixes {board[:12]}, not in the tree"
+    # backported, before the fork, or in the plan: nothing to note
+    assert not any(cands[n].lacks for n in ("fix_backported", "fix_old", "fix_path"))
