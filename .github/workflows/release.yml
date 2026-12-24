@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Publish with PyPI trusted publishing, no API token: a v* tag publishes to
+# PyPI, a manual run to TestPyPI. Each index needs a trusted publisher for
+# this repository, workflow release.yml and the environment named below.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test
+        run: |
+          pip install -e ".[dev]"
+          pytest -q
+      - name: Tag matches the version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(python -c "import subsync; print(subsync.__version__)")
+          test "${GITHUB_REF_NAME}" = "v${version}" || {
+              echo "tag ${GITHUB_REF_NAME} does not match version ${version}"
+              exit 1
+          }
+      - name: Build
+        run: |
+          pip install build twine
+          python -m build
+          twine check --strict dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref_type == 'tag' && 'pypi' || 'testpypi' }}
+    permissions:
+      id-token: write  # trusted publishing; nothing else gets it
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: ${{ github.ref_type == 'tag' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}

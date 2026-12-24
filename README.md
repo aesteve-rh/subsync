@@ -35,8 +35,15 @@ by Jiri Benc.
 
 ## Install
 
-In a virtual environment, which keeps the dependencies out of the system
-Python:
+From PyPI, as `kernel-subsync` (the command is still `subsync`), with pipx,
+which keeps it in its own environment:
+
+```bash
+pipx install kernel-subsync
+```
+
+From a clone, in a virtual environment, which keeps the dependencies out of
+the system Python:
 
 ```bash
 python3 -m venv .venv
@@ -284,6 +291,20 @@ mypy subsync/ tests/
 ruff format subsync/ tests/
 ruff check subsync/ tests/
 ```
+
+### Releasing
+
+`.github/workflows/release.yml` publishes to PyPI with trusted publishing:
+set `__version__` in `subsync/__init__.py`, then tag and push the tag.
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The workflow runs the tests, checks that the tag matches the version, and
+publishes. Running it by hand from the Actions tab publishes to TestPyPI
+instead, to try a release first.
 
 ## License
 

@@ -1,0 +1,3 @@
+# tests ship in the sdist with their conftest.py, for distro packaging
+graft tests
+global-exclude __pycache__ *.py[co]

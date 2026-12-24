@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 [project]
-name = "subsync"
+# "subsync" is taken on PyPI; the package and the command keep the name
+name = "kernel-subsync"
 description = "Sync a kernel subsystem to an upstream tag via kerneloscope and git-backport"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,6 +14,18 @@ dependencies = [
     "pyyaml",
 ]
 dynamic = ["version"]
+keywords = ["kernel", "backport", "rhel", "centos-stream", "git"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Version Control :: Git",
+]
+
+[project.urls]
+Homepage = "https://github.com/aesteve-rh/subsync"
+Issues = "https://github.com/aesteve-rh/subsync/issues"
 
 [project.optional-dependencies]
 dev = [
