@@ -11,7 +11,7 @@ import urllib.request
 from functools import cached_property
 from typing import Any, TypedDict
 
-from .log import log
+from .log import SubsyncError, log
 
 SERVER = "https://kerneloscope.engineering.redhat.com/rpc"
 TIMEOUT = 60  # seconds per request; a half open VPN otherwise hangs forever
@@ -37,7 +37,7 @@ class Row(_RowBase, total=False):
     fixes: list[str]  # get_missing_fixes: full shas of the commits fixing this one
 
 
-class KerneloscopeError(Exception):
+class KerneloscopeError(SubsyncError):
     pass
 
 

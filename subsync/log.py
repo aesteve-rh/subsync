@@ -8,9 +8,6 @@ or --ids, which stays on click.echo and can be piped.
 
 import logging
 import sys
-from typing import IO, Any
-
-import click
 
 log = logging.getLogger("subsync")
 
@@ -33,8 +30,8 @@ def setup(verbose: bool = False) -> None:
     log.setLevel(logging.DEBUG if verbose else logging.INFO)
 
 
-class SubsyncError(click.ClickException):
-    """An expected failure: logged as ERROR: message, exit status 1."""
+class SubsyncError(Exception):
+    """Base of the expected failures, which the CLI shows as ERROR: message.
 
-    def show(self, file: IO[Any] | None = None) -> None:
-        log.error(self.format_message())
+    Anything else is a bug and keeps its traceback.
+    """

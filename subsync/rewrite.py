@@ -27,13 +27,14 @@ import pygit2
 from pygit2.enums import SortMode
 
 from .cve import Vulns
+from .log import SubsyncError
 
 UPSTREAM_RE = re.compile(r"^commit ([0-9a-f]{40})$", re.MULTILINE)
 CVE = "CVE: "
 TRACKERS = ("JIRA:", "Bugzilla:", "CVE:")  # the CVE lines go after the last of these
 
 
-class RewriteError(Exception):
+class RewriteError(SubsyncError):
     pass
 
 

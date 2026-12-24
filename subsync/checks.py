@@ -31,7 +31,7 @@ class Result(NamedTuple):
     detail: str  # the detail string, or the error
 
 
-class CheckError(Exception):
+class CheckError(SubsyncError):
     """A failed check."""
 
 

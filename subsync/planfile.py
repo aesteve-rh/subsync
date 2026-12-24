@@ -15,6 +15,7 @@ import re
 from pathlib import Path
 
 from .collect import Candidate, Status
+from .log import SubsyncError
 
 HELP = """\
 #
@@ -25,7 +26,7 @@ HELP = """\
 LINE_RE = re.compile(rf"({'|'.join(s.value for s in Status)})\s+([0-9a-f]{{7,40}})(?:\s|$)")
 
 
-class PlanError(Exception):
+class PlanError(SubsyncError):
     pass
 
 

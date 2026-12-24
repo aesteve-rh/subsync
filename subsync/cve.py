@@ -3,10 +3,12 @@
 
 from pathlib import Path
 
+from .log import SubsyncError
+
 VULNS_URL = "https://git.kernel.org/pub/scm/linux/security/vulns.git"
 
 
-class VulnsError(Exception):
+class VulnsError(SubsyncError):
     pass
 
 

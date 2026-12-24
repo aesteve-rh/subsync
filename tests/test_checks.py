@@ -4,7 +4,6 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-import click
 import pygit2
 import pytest
 from conftest import LINUX, Kernel, commit, git, tool
@@ -18,6 +17,7 @@ from subsync.checks import (
     preflight,
 )
 from subsync.kerneloscope import KerneloscopeError
+from subsync.log import SubsyncError
 
 
 @pytest.fixture
@@ -70,9 +70,9 @@ def test_plan_checks_only_what_plan_needs() -> None:
 
 def test_failures_are_collected(kernel: Kernel, capsys: pytest.CaptureFixture[str]) -> None:
     pf = Preflight(tag="v9", tree="nope", path=str(kernel.path), apply=False, need_owners=False)
-    with pytest.raises(click.ClickException) as e:
+    with pytest.raises(SubsyncError) as e:
         preflight(pf)
-    assert e.value.message == (
+    assert str(e.value) == (
         "preflight failed:\n"
         "  tag v9: refs/tags/v9 not found, run: git fetch upstream --tags\n"
         "  kerneloscope tree: kerneloscope knows no tree nope"
@@ -254,10 +254,10 @@ def test_local_preflight(kernel: Kernel, vulns_dir: Path, git_backport: str) -> 
     ctx = local_preflight(Preflight(vulns=str(vulns_dir), path=str(kernel.path)))
     assert ctx.branch == "work"
     assert ctx.cves.lookup(kernel.sha["path"]) == ["CVE-2024-1"]
-    with pytest.raises(click.ClickException, match="vulns repo: not set"):
+    with pytest.raises(SubsyncError, match="vulns repo: not set"):
         local_preflight(Preflight(path=str(kernel.path)))
     (kernel.path / ".git" / "rebase-apply").mkdir()
-    with pytest.raises(click.ClickException, match="no backport in progress: a git am is in"):
+    with pytest.raises(SubsyncError, match="no backport in progress: a git am is in"):
         local_preflight(Preflight(vulns=str(vulns_dir), path=str(kernel.path)))
     # which is what continue expects, given git-backport
     pf = Preflight(vulns=str(vulns_dir), path=str(kernel.path))

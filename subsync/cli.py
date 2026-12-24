@@ -3,19 +3,17 @@
 
 import subprocess
 from collections.abc import Callable
-from typing import Any, TypeVar
+from typing import IO, Any, TypeVar
 
 import click
 import pygit2
 
 from . import __version__, checks, config, planfile
-from .backport import BackportError, backport, forget, resume
+from .backport import backport, forget, resume
 from .collect import Candidate, Collector, Status, load_excluded
-from .kerneloscope import KerneloscopeError
 from .log import SubsyncError, log, setup
-from .owners import OwnersError, paths_to_regex
-from .planfile import PlanError
-from .rewrite import Report, RewriteError, add_cve_lines
+from .owners import paths_to_regex
+from .rewrite import Report, add_cve_lines
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -79,20 +77,24 @@ _selection = _options(
 )
 
 
-class _Group(click.Group):
-    """Turns expected failures from any subcommand into a clean error message.
+class _Failed(click.ClickException):
+    """Shown as ERROR: message, with exit status 1."""
 
-    Anything else is a bug and keeps its traceback.
-    """
+    def show(self, file: IO[Any] | None = None) -> None:
+        log.error(self.format_message())
+
+
+class _Group(click.Group):
+    """Turns expected failures from any subcommand into a clean error message."""
 
     def invoke(self, ctx: click.Context) -> Any:
         try:
             return super().invoke(ctx)
-        except (BackportError, OwnersError, KerneloscopeError, RewriteError, PlanError) as e:
-            raise SubsyncError(str(e)) from e
+        except SubsyncError as e:
+            raise _Failed(str(e)) from e
         except subprocess.CalledProcessError as e:
             stderr = e.stderr.strip() if isinstance(e.stderr, str) else ""
-            raise SubsyncError(f"{' '.join(e.cmd)} failed: {stderr}") from e
+            raise _Failed(f"{' '.join(e.cmd)} failed: {stderr}") from e
 
 
 def _collect(

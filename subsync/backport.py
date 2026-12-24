@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pygit2
 
-from .log import log
+from .log import SubsyncError, log
 
 URL = "https://github.com/mripard/git-backport"
 
@@ -23,7 +23,7 @@ OPTIONS = ("--remote", "--ref", "--jira")  # what command() passes
 PENDING = ("resume", "list", "abort")  # what BackportError tells the user to run
 
 
-class BackportError(Exception):
+class BackportError(SubsyncError):
     pass
 
 

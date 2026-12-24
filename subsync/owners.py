@@ -11,13 +11,15 @@ from typing import Any
 
 import yaml
 
+from .log import SubsyncError
+
 OWNERS_URL = (
     "https://gitlab.com/redhat/centos-stream/src/kernel/documentation"
     "/-/raw/main/info/owners.yaml?inline=false"
 )
 
 
-class OwnersError(Exception):
+class OwnersError(SubsyncError):
     pass
 
 
