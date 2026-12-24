@@ -30,3 +30,14 @@ def test_git(repo: Path) -> None:
         check=True,
     ).stdout.split()[0]
     assert ids[two] == expected
+
+
+def test_is_ancestor(repo: Path) -> None:
+    old = git(repo, "rev-parse", "HEAD")
+    git(repo, "tag", "v1")
+    new = commit(repo, "after the tag")
+    g = Git(str(repo))
+    assert g.is_ancestor(old, "v1")  # the tag itself
+    assert g.is_ancestor(old, "HEAD")
+    assert not g.is_ancestor(new, "v1")
+    assert not g.is_ancestor("e" * 40, "v1")  # not local

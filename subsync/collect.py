@@ -147,14 +147,14 @@ class Collector:
         self.cands[sha] = cand
         return cand
 
-    def _path_commits(self, top: str | None = None) -> list[Row]:
+    def _path_commits(self) -> list[Row]:
+        """Upstream commits on the paths that the tree lacks, up to the newest."""
         return self.k.call_list(
             "commit_list",
             tree_special="UPSTREAM",
             notin=self.tree,
             path=self.include,
             excl=self.exclude,
-            top=top,
             options=["partial"],
             commit_with_subject=True,
         )
@@ -181,34 +181,43 @@ class Collector:
     def _selected(self) -> list[str]:
         return [c.sha for c in self.cands.values() if c.status != Status.SKIP]
 
+    def _since_origin(self, rev: str) -> str:
+        """REV, limited to what came after the tree's upstream origin."""
+        origin = self.k.trees[self.tree].get("origin")
+        return f"{origin}..{rev}" if origin else rev
+
     def _topo_order(self) -> dict[str, int]:
         """Position of each local upstream commit since the tree base, oldest first."""
-        origin = self.k.trees[self.tree].get("origin")
-        span = f"{origin}..{self.upstream}" if origin else self.upstream
-        commits = self.git.rev_list("--topo-order", "--reverse", span)
+        commits = self.git.rev_list("--topo-order", "--reverse", self._since_origin(self.upstream))
         return {sha: i for i, sha in enumerate(commits)}
 
-    def _add_up_to_tag(self) -> None:
-        """Commits on the paths up to the tag."""
-        log.info("Asking kerneloscope for the commits on the paths up to %s", self.tag)
-        rows = self._path_commits(top=self.tag)
-        log.info("  %d not in %s", len(rows), self.tree)
+    def _add_path_commits(self) -> None:
+        """Commits on the paths: up to the tag they apply, after it mainline
+        fixes apply and the rest is reviewed.
+
+        One kerneloscope query, split locally: asking for the commits up to
+        the tag would return a subset of the same list.
+        """
+        log.info("Asking kerneloscope for the commits on the paths")
+        rows = self._path_commits()
+        up_to_tag = set(self.git.rev_list(self._since_origin(self.tag)))
+        post_tag = set(self.git.rev_list(f"{self.tag}..{self.upstream}"))
+        pre, post = [], []
         for row in rows:
+            if row["commit"] in post_tag:
+                post.append(row)
+            # before the tree's origin, rare: skipped later, as not fetched
+            elif row["commit"] in up_to_tag or self.git.is_ancestor(row["commit"], self.tag):
+                pre.append(row)
+            # else after the local upstream ref, kerneloscope being ahead of it
+        log.info("  %d up to %s, %d after it in %s", len(pre), self.tag, len(post), self.upstream)
+        for row in pre:
             cand = self._add(row, "path")
             if cand and row.get("is_partial"):
                 cand.status, cand.reason = Status.REVIEW, "partially backported already"
             elif cand and row.get("is_reverted"):
                 cand.status, cand.reason = Status.REVIEW, "reverted upstream"
-
-    def _add_post_tag(self) -> None:
-        """Commits on the paths after the tag: mainline fixes apply, the rest is reviewed."""
-        post_tag = set(self.git.rev_list(f"{self.tag}..{self.upstream}"))
-        log.info("Asking kerneloscope for the commits on the paths after %s", self.tag)
-        rows = [r for r in self._path_commits() if r["commit"] in post_tag]
-        log.info("  %d in %s", len(rows), self.upstream)
-        for row in rows:
-            if row["merge"] or row["commit"] in self.cands:
-                continue
+        for row in post:  # merges are left out by _add
             if FIXES_RE.search(self.git.message(row["commit"])):
                 self._add(row, "postfix")
             else:
@@ -329,8 +338,7 @@ class Collector:
     def collect(self) -> list[Candidate]:
         order = self._topo_order()
         # order matters: series and fixes are looked up for what is selected so far
-        self._add_up_to_tag()
-        self._add_post_tag()
+        self._add_path_commits()
         self._review_treewide()  # before the fixes, so its fixes follow it to review
         self._add_series()
         self._add_fixes()

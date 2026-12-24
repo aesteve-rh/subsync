@@ -117,8 +117,8 @@ def add_upstream(
 ) -> None:
     """Commit CHANGES to upstream/master; kerneloscope lists them on the paths.
 
-    pre_tag lists them as up to the tag, otherwise as after it. listed
-    limits which ones kerneloscope lists (default all).
+    pre_tag moves the tag past them, so they come up to it. listed limits
+    which ones kerneloscope lists (default all).
     """
     p = k.path
     git(p, "checkout", "-q", "master")
@@ -132,14 +132,13 @@ def add_upstream(
                 git(p, "add", path)
         k.sha[name] = commit(p, message)
     git(p, "update-ref", "refs/remotes/upstream/master", "HEAD")
+    if pre_tag:
+        git(p, "tag", "-f", "v1")
     git(p, "checkout", "-q", "work")
 
     subjects = {name: message.split("\n")[0] for name, message, _ in changes}
     rows = [k.row(n, merge=False, subject=subjects[n]) for n in listed or subjects]
-    old = k.kscope.responses["commit_list"]
-    k.kscope.responses["commit_list"] = lambda top=None, **kw: (
-        old(top=top) + (rows if pre_tag or not top else [])
-    )
+    k.kscope.responses["commit_list"] = k.kscope.responses["commit_list"] + rows
 
 
 def test_collect_skips_duplicate_patches(kernel: Kernel) -> None:

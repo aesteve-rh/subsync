@@ -32,8 +32,18 @@ class Git:
 
     def message(self, sha: str) -> str:
         """The commit message of SHA, empty if it is not a local commit."""
-        obj = self.repo.get(sha)
-        return obj.message if isinstance(obj, pygit2.Commit) else ""
+        try:
+            return self.repo[sha].peel(pygit2.Commit).message
+        except KeyError:
+            return ""
+
+    def is_ancestor(self, sha: str, rev: str) -> bool:
+        """Whether SHA is REV or reachable from it, False if it is not local."""
+        top = self.repo.revparse_single(rev).peel(pygit2.Commit).id
+        try:  # descendant_of is False for the commit itself
+            return str(top) == sha or self.repo.descendant_of(top, sha)
+        except pygit2.GitError:  # not a local commit
+            return False
 
     def changed_files(self, shas: Iterable[str]) -> dict[str, list[str]]:
         """sha -> paths it changes."""

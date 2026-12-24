@@ -99,10 +99,8 @@ def test_output_streams(run: Run, kernel: Kernel, plan_args: list[str]) -> None:
     r = run("plan", *plan_args)
     assert r.stdout.startswith("CAN on rhel-10.4")
     assert r.stderr.splitlines() == [
-        "Asking kerneloscope for the commits on the paths up to v1",
-        "  4 not in rhel-10.4",
-        "Asking kerneloscope for the commits on the paths after v1",
-        "  2 in upstream/master",
+        "Asking kerneloscope for the commits on the paths",
+        "  4 up to v1, 2 after it in upstream/master",
         "Asking kerneloscope for the rest of their upstream series",
         "Asking kerneloscope for missing fixes and reverts",
     ]

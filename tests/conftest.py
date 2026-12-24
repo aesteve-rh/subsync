@@ -174,7 +174,8 @@ class Kernel:
 
 @pytest.fixture
 def kernel(repo: Path, monkeypatch: pytest.MonkeyPatch) -> Kernel:
-    """Upstream: reverted, partial, path (tag v1), postfix, posttag, sibling, fix, fix2, mention.
+    """Upstream: merge, reverted, partial, path (tag v1), postfix, posttag, sibling, fix, fix2,
+    mention.
 
     Branch work tracks origin/main of a centos-stream-10 remote (tree
     rhel-10.4); upstream/master and the local master hold the upstream
@@ -190,7 +191,7 @@ def kernel(repo: Path, monkeypatch: pytest.MonkeyPatch) -> Kernel:
 
     git(repo, "checkout", "-q", "-b", "master")
     sha = {}
-    for name in ("reverted", "partial", "path"):
+    for name in ("merge", "reverted", "partial", "path"):
         sha[name] = commit(repo, f"can: {name}")
     git(repo, "tag", "v1")
     sha["postfix"] = commit(repo, f'can: postfix\n\nFixes: {sha["path"][:12]} ("can: path")')
@@ -205,12 +206,12 @@ def kernel(repo: Path, monkeypatch: pytest.MonkeyPatch) -> Kernel:
         k.row("reverted", merge=False, is_reverted=True),
         k.row("partial", merge=False, is_partial=True),
         k.row("path", merge=False),
-        k.row("f" * 40, merge=True),
+        k.row("merge", merge=True),
     ]
     post_tag = [k.row(n, merge=False) for n in ("postfix", "posttag")]
     k.kscope.responses = {
         "get_trees": TREES,
-        "commit_list": lambda top=None, **_: pre_tag if top else pre_tag + post_tag,
+        "commit_list": pre_tag + post_tag,
         "get_missing_series": [
             k.row("sibling", added=True, included=False),
             k.row("path", added=False, included=True),
